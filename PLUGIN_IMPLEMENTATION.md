@@ -135,30 +135,87 @@ var isCarousel = isDynamicGroup && dynamicGroupsViewMode === "carousel";
 
 ### Native Video — Bidirectional Sync
 
-**Video → Chart**: The `modalLooker` object (shared via Recoil) exposes live state subscriptions:
+> Rewritten 2026-07-29. The previous implementation read and wrote through
+> `fos.modalLooker` exclusively. That atom is **structurally unreliable** (see
+> "Why `modalLooker` cannot be trusted" below), which broke sync on real FOE
+> deployments while still working on a local standalone server.
+
+**Video → Chart** — uses the *supported* playback timeline, not the looker.
+`VideoLooker.postProcess()` publishes its frame number into a jotai atom on every
+frame (`looker/src/lookers/video.ts:382-387`, gated on `config.enableTimeline`,
+which the modal sets `true`). The intended reader is `__fopb__.useFrameNumber()`
+(`playback/src/lib/timeline/use-frame-number.ts`):
 
 ```js
-modalLooker.subscribeToState("frameNumber", function(v) {
-    // Update chart's blue vertical line position
+var names = timelineNames(openSampleId, groupId);
+var frame = useFrameNumberSafe(names.lookerName);   // -1 = timeline not initialized
+```
+
+Two names matter: `postProcess` always writes `timeline-${config.sampleId}`, while
+`TimelineController` *creates* the group-aware name (`timeline-${groupId}` when
+grouped). We read the looker-written name first, then the app name, then the raw
+atom. `-1` is passed straight through — every chart already guards on
+`currentFrame >= 1`, so the playhead hides instead of lying about frame 1.
+
+Playing state comes from `__fopb__.getPlayheadStateAtom(name)`. We deliberately do
+**not** call `__fopb__.useTimeline()`, whose effect calls `refresh()` and fans
+`renderFrame` out to subscribers.
+
+**Chart → Video** — `updater({ frameNumber })` and nothing else:
+
+```js
+looker.pause();                     // public; stops the rAF loop clobbering the write
+looker.updater(function (s) {       // functional: clamp against the looker's own state
+  return { frameNumber: n, seeking: false, playing: false };
 });
-modalLooker.subscribeToState("playing", function(v) { ... });
 ```
 
-**Chart → Video**: Uses three `modalLooker` methods:
+**Never write `video.currentTime` yourself.** `VideoElement.renderSelf` is the sole
+writer (`looker/src/elements/video.ts:749-752`) and owns a private `this.frameNumber`
+cache. An external write (a) uses the wrong epsilon — FiftyOne uses
+`getTime = (f - 1 + 0.01) / frameRate` (`elements/util.ts:107`), and the `+0.01`
+exists because the inverse is `Math.floor(time*rate + 1)`; (b) uses the wrong rate
+(the Python operator reports `metadata.frame_rate`, e.g. `29.667`, while the looker
+uses `config.frameRate`, e.g. `30`); (c) double-decodes; (d) poisons that cache so
+later syncs silently no-op; and (e) lets the next `postProcess()` republish the old
+frame into the very atom our playhead now reads.
 
-```js
-function seekVideoToFrame(frameNumber, modalLooker, fps) {
-    // 1. Seek the <video> element (not in regular DOM, only via modalLooker)
-    var video = modalLooker.getVideo();
-    video.currentTime = (frameNumber - 1) / fps;
+Passing a **frame number** removes frame-rate conversion from the plugin entirely.
 
-    // 2. Sync the looker's internal state (overlays, frame counter)
-    modalLooker.updater({ frameNumber: frameNumber });
+**Every seek is validated first** (`tdpClassifyLooker`) and **verified after**
+(2×rAF, then compare `state.frameNumber` to the target). A failure produces a reason
+code, one deduped console warning, and a visible panel notice — never a silent no-op.
+`window.__tdpSeekDoctor()` reports which precondition fails right now.
 
-    // 3. Pause playback (stay on the seeked frame)
-    modalLooker.pause();
-}
-```
+### Why `modalLooker` cannot be trusted
+
+Verified in `fiftyone-teams` @ develop:
+
+- `state/src/recoil/modal.ts:28-32` — `default: null`, no effects, no cleanup.
+- Only two writers (`Modal/use-looker.ts:132-134`, `Modal/ImaVidLooker.tsx:86-91`);
+  **neither ever writes `null`**, and nothing clears it (`useClearModal.ts:22-47`
+  never touches it). `use-looker.ts:96-98` calls `looker.destroy()` on unmount, so
+  the atom retains a **destroyed** looker indefinitely.
+- `VideoAnnotationSurface` (annotate mode), `LighterSampleRenderer`, and
+  `ModalSampleRenderer` never write it at all (`ModalLooker.tsx:106-131`) — the
+  annotate package contains zero `@fiftyone/looker` imports.
+- `abstract.ts:914-947` (`loadSample`) never refreshes `state.config.sampleId`, so a
+  looker that survives a sample change reports the original id forever. Treat
+  `looker.sample._id` as identity and a `config.sampleId` mismatch as a warning.
+- `setModalLooker` runs in a post-paint `useEffect` and `Suspense` widens the gap, so
+  there is a window where the atom points at the previous sample's looker. Hence the
+  bounded retry (`0/120/400ms`) on transient codes.
+- `modalMode` is a jotai atom persisted to **localStorage per dataset**
+  (`state/src/jotai/modal.ts:24-28`), so Annotate mode is sticky across reloads, and
+  Annotate is reachable for plain video (`utilities/src/media.ts:26-30`).
+
+Because `updater()` is a **generic state merge**, `updater({frameNumber})` writes a
+phantom `frameNumber` onto *any* looker — including `ImaVidLooker`, which actually
+uses `currentFrameNumber` (`looker/src/state.ts:431`). State appears to change while
+nothing renders. That is why the classifier fingerprints the state shape
+(`buffers`+`lockedToSupport`+`hasPoster` = Video; `currentFrameNumber`+`bufferManager`
+= ImaVid) rather than trusting `constructor.name`, which the production bundle
+minifies to a single letter.
 
 ### ImaVid (Video Mode) — Bidirectional Sync
 
@@ -239,22 +296,40 @@ if (targetSampleId) {
 
 ### Why other approaches don't work (native video)
 
+> Three entries below were **wrong** in earlier revisions of this document and have
+> been corrected against `fiftyone-teams` @ develop. The corrected reasons matter,
+> because the old ones pointed at fixes that cannot work.
+
 | Approach | Why it fails |
 |----------|-------------|
-| `fopb.seekTo()` via `useTimelineVizUtils` | Writes to jotai atoms, but UMD plugins have a different jotai store context than the video player. Atom writes are invisible to the video player. |
-| `fopb.dispatchTimelineSetFrameNumberEvent()` | Dispatches a CustomEvent on `window`, but the listener (`useCreateTimeline`) is not active in this FOE version. |
-| `document.querySelector("video")` | Returns `null` — the `<video>` element is not in the regular DOM. FiftyOne renders video through a canvas-based Looker that manages the `<video>` element internally. |
+| `fopb.seekTo()` via `useTimelineVizUtils` | **Not** a store-isolation problem — plugins share the app's single jotai default store (`fos.jotaiStore`, which `VideoLooker` itself imports). It fails because it only writes `setFrameNumberAtom`, and **no `VideoLooker` subscriber exists** to render the result. |
+| `fopb.dispatchTimelineSetFrameNumberEvent()` (and the built-in `set_frame_number` operator) | The listener **is** active (`use-create-timeline.ts:429-445`). It pauses the playhead and sets the frame atom, but `Modal/VideoLooker.tsx:57-80` calls `useCreateTimeline({optOutOfAnimation: true})` and **never** `subscribe()` / `registerOnSeekCallbacks`, so nothing reaches the video. Worse than a no-op: it moves our own playhead while the picture stays put, and a playing video overwrites the atom on the next frame. |
+| `document.querySelector("video")` | Returns `null`, but not because of "canvas rendering". `VideoElement.renderSelf` returns `null` on **every** path (`elements/video.ts:695,700,710,722,754`) and `elements/base.ts:90-101` only appends children whose `renderSelf` returned an element — so the `<video>` is **never inserted into the DOM** at all. It exists only as a detached decode source drawn onto a canvas. Walking `lookerElement.children` still reaches it. |
 | `modalLooker.updateOptions({frameNumber})` | Updates viewer options (zoom, pan, etc.), not playback state. |
 
-### Why `modalLooker` works
+### Supported vs unsupported surface
 
-The `modalLooker` is the actual Looker instance, shared between the video player and plugin panels via a **Recoil atom** (`fos.modalLooker`). Recoil atoms are shared across the entire app, unlike jotai atoms which can be scoped to different Providers. This gives the plugin direct access to:
+| Direction | Status | Mechanism |
+|---|---|---|
+| Read current frame | **Supported** | `__fopb__.useFrameNumber()`; in-repo precedent `SchemaIO/components/FrameLoaderView.tsx:86-99` |
+| Read play/pause | **Supported** | `__fopb__.getPlayheadStateAtom()` |
+| Seek ImaVid | **Supported** | `dispatchTimelineSetFrameNumberEvent` — ImaVid *does* subscribe with `renderFrame` |
+| **Seek native video** | **UNSUPPORTED** | no public API exists; we use `looker.updater()`, which is declared `protected` (`lookers/abstract.ts:118`). `VideoLooker` has no public `seek()`/`setFrameNumber`. |
 
-- `getVideo()` — the hidden `<video>` element (native video only)
-- `lookerElement.children[0]` — the `ImaVidElement` with `drawFrameNoAnimation()` (ImaVid only)
-- `updater()` — the state synchronization function
-- `pause()` / `play()` — playback control
-- `subscribeToState()` — live state subscriptions
+**Known FOE gap:** native video is the only modal surface whose timeline is
+*write-only* — ImaVid registers `renderFrame` + seek callbacks, native video doesn't.
+So FiftyOne's own `set_frame_number` operator is silently inert on native video. Worth
+a FOEPD ticket; until it's fixed, the seek path here depends on one `protected`
+internal, guarded with `typeof` checks and a visible failure notice.
+
+### Internals this plugin still depends on
+
+| Internal | Used for | If it breaks |
+|---|---|---|
+| `looker.updater` (`protected`) | the seek | `MISSING_UPDATER` notice; seeking disabled |
+| `looker.lookerElement` (`protected`) | liveness + `<video>` walk | falls back to `config.sampleId` comparison |
+| `fos.modalLooker` | seek target only (never the read path) | every use validated; refusal is visible |
+| `looker.state.{destroyed,loaded,config,buffers,…}` | classification | over/under-strict validation → one notice state |
 
 ## Data Flow
 
