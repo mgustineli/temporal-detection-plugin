@@ -33,6 +33,26 @@
   var foo = window.__foo__;
   var fop = window.__fop__;
   var mui = window.__mui__;
+  var fopb = window.__fopb__ || null; // @fiftyone/playback (timeline)
+  var fol = window.__fol__ || null; // @fiftyone/looker (class identity)
+
+  // jotai is NOT externalized to plugins — never bundle it. fos.jotaiStore is
+  // the same module-global default store that VideoLooker writes frames into.
+  var jotaiStore = (fos && fos.jotaiStore) || null;
+
+  // Probed once so hook counts can never change between renders.
+  var HAS_TIMELINE_HOOK = !!(fopb && typeof fopb.useFrameNumber === "function");
+  var HAS_TIMELINE_ATOMS = !!(
+    fopb &&
+    jotaiStore &&
+    typeof fopb.getFrameNumberAtom === "function" &&
+    typeof fopb.getPlayheadStateAtom === "function"
+  );
+  var useFrameNumberSafe = HAS_TIMELINE_HOOK
+    ? fopb.useFrameNumber
+    : function () {
+        return -1;
+      };
 
   var Box = mui.Box;
   var Typography = mui.Typography;
@@ -123,10 +143,58 @@
   }
 
   // ==========================================================
+  // Timeline names.
+  // VideoLooker.postProcess() always writes `timeline-${config.sampleId}`,
+  // while TimelineController CREATES the group-aware name. Those differ for
+  // grouped video, so we read the looker-written name first.
+  // ==========================================================
+  function timelineNames(sampleId, groupId) {
+    var appName =
+      fopb && typeof fopb.getTimelineNameFromSampleAndGroupId === "function"
+        ? fopb.getTimelineNameFromSampleAndGroupId(sampleId, groupId)
+        : groupId
+          ? "timeline-" + groupId
+          : sampleId
+            ? "timeline-" + sampleId
+            : "fo-timeline-global";
+    return {
+      appName: appName,
+      lookerName: sampleId ? "timeline-" + sampleId : appName,
+    };
+  }
+
+  // Subscribe to a jotai atom through the app's store (no jotai dependency).
+  function useJotaiAtomValue(atom) {
+    var _s = useState(function () {
+      try {
+        return atom && jotaiStore ? jotaiStore.get(atom) : undefined;
+      } catch (e) {
+        return undefined;
+      }
+    });
+    var value = _s[0];
+    var setValue = _s[1];
+    useEffect(
+      function () {
+        if (!atom || !jotaiStore || typeof jotaiStore.sub !== "function") return;
+        var read = function () {
+          try {
+            setValue(jotaiStore.get(atom));
+          } catch (e) {}
+        };
+        read();
+        return jotaiStore.sub(atom, read);
+      },
+      [atom],
+    );
+    return value;
+  }
+
+  // ==========================================================
   // Hook: useVideoState
-  // Reads video playback state from the modal looker.
-  // Handles both regular video and ImaVid modes.
-  // Pattern from cariad-imavid-state plugin.
+  // Reads video playback state per mode:
+  //   ImaVid / pagination / carousel -> recoil atoms (unchanged)
+  //   native video -> the supported @fiftyone/playback timeline
   // ==========================================================
   function useVideoState() {
     var isImaVid = useRecoilValue(fos.shouldRenderImaVidLooker(true));
@@ -157,6 +225,75 @@
     var stateRef = useRef({ playing: false, frameNumber: 1 });
     var _s = useState(0);
     var forceUpdate = _s[1];
+
+    // ---- native-video sync via the supported playback timeline ----
+    // These hooks are UNCONDITIONAL so hook order is identical in all modes.
+    var openSampleId = useRecoilValue(fos.nullableModalSampleId);
+    var groupId = useRecoilValue(fos.groupId);
+    var names = React.useMemo(
+      function () {
+        return timelineNames(openSampleId, groupId);
+      },
+      [openSampleId, groupId],
+    );
+
+    // -1 means "that timeline is not initialized" (use-frame-number.ts).
+    var frameFromLooker = useFrameNumberSafe(names.lookerName);
+    var frameFromApp = useFrameNumberSafe(names.appName);
+
+    // Fallback for the pre-load window and for grouped video, where the
+    // looker writes a name that was never initialized.
+    var rawFrameAtom = React.useMemo(
+      function () {
+        return HAS_TIMELINE_ATOMS ? fopb.getFrameNumberAtom(names.lookerName) : null;
+      },
+      [names.lookerName],
+    );
+    var rawFrame = useJotaiAtomValue(rawFrameAtom);
+
+    var playheadAtom = React.useMemo(
+      function () {
+        return HAS_TIMELINE_ATOMS ? fopb.getPlayheadStateAtom(names.appName) : null;
+      },
+      [names.appName],
+    );
+    var playhead = useJotaiAtomValue(playheadAtom);
+
+    var isNative = !isImaVid && !isDynamicGroup;
+
+    // Resolve the native frame, best source first.
+    var nativeFrame = -1;
+    var nativeStatus = "ok";
+    if (frameFromLooker > 0) {
+      nativeFrame = frameFromLooker;
+    } else if (frameFromApp > 0) {
+      nativeFrame = frameFromApp;
+    } else if (typeof rawFrame === "number" && rawFrame >= 1) {
+      nativeFrame = rawFrame;
+      nativeStatus = "degraded-atom";
+    } else {
+      nativeStatus = "waiting";
+    }
+
+    // Annotate mode renders a Lighter surface with no looker at all, and the
+    // timeline atom keeps serving the LAST explore frame — so gate on the mode,
+    // not on the atom, or the playhead silently lies.
+    var modalMode = useJotaiAtomValue((fos && fos.modalMode) || null);
+    if (isNative && modalMode === "annotate") {
+      nativeFrame = -1;
+      nativeStatus = "unsupported-surface";
+    }
+
+    // Keep the module-level snapshot fresh for the imperative seek path.
+    __tdpLive.looker = modalLooker;
+    __tdpLive.openSampleId = openSampleId;
+    __tdpLive.ts = Date.now();
+    __tdpLive.mounted = true;
+    useEffect(function () {
+      return function () {
+        __tdpLive.mounted = false;
+      };
+    }, []);
 
     useEffect(
       function () {
@@ -197,87 +334,597 @@
           return;
         }
 
-        // Path 4: Regular video — subscribe to looker state
-        if (modalLooker && typeof modalLooker.subscribeToState === "function") {
-          stateRef.current = {
-            playing: modalLooker.state.playing,
-            frameNumber: modalLooker.state.frameNumber,
-          };
-          forceUpdate(function (n) {
-            return n + 1;
-          });
-
-          var unsub1 = modalLooker.subscribeToState("playing", function (v) {
-            stateRef.current = {
-              playing: v,
-              frameNumber: stateRef.current.frameNumber,
-            };
-            forceUpdate(function (n) {
-              return n + 1;
-            });
-          });
-
-          var unsub2 = modalLooker.subscribeToState(
-            "frameNumber",
-            function (v) {
-              stateRef.current = {
-                playing: stateRef.current.playing,
-                frameNumber: v,
-              };
-              forceUpdate(function (n) {
-                return n + 1;
-              });
-            },
-          );
-
-          return function () {
-            unsub1();
-            unsub2();
-          };
-        }
+        // Path 4 (native video) is no longer handled here — it reads the
+        // playback timeline above instead of subscribing to the looker, so a
+        // null/stale/destroyed looker can no longer freeze the playhead.
       },
-      [isDynamicGroup, isCarousel, dynamicGroupIndex, isImaVid, imaVidFrameNumber, imaVidPlaying, modalLooker],
+      [isDynamicGroup, isCarousel, dynamicGroupIndex, isImaVid, imaVidFrameNumber, imaVidPlaying],
     );
 
     return {
-      playing: stateRef.current.playing,
-      frameNumber: stateRef.current.frameNumber,
+      playing: isNative ? playhead === "playing" : stateRef.current.playing,
+      frameNumber: isNative ? nativeFrame : stateRef.current.frameNumber,
       modalLooker: modalLooker,
       isImaVid: isImaVid,
       isDynamicGroup: isDynamicGroup,
       isCarousel: isCarousel,
       setDynamicGroupIndex: setDynamicGroupIndex,
       setImaVidFrameNumber: setImaVidFrameNumber,
+      isNative: isNative,
+      syncStatus: isNative ? nativeStatus : "ok",
+      timelineName: names.lookerName,
     };
   }
 
   // ==========================================================
-  // Utility: seekVideoToFrame
-  // Uses modalLooker.getVideo() to seek the <video> element
-  // (not in regular DOM, only accessible via the looker) and
-  // modalLooker.updater() to sync internal looker state.
+  // Diagnostics (off by default)
+  // Set window.__TDP_DEBUG = true in the console to trace sync.
   // ==========================================================
-  function seekVideoToFrame(frameNumber, modalLooker, fps) {
-    if (!modalLooker) return;
+  function tdpLog() {
+    if (!window.__TDP_DEBUG) return;
+    try {
+      console.log.apply(console, ["[TDP]"].concat([].slice.call(arguments)));
+    } catch (e) {}
+  }
 
-    // Seek the actual video element (native video only)
-    if (typeof modalLooker.getVideo === "function") {
-      var video = modalLooker.getVideo();
-      if (video && video.currentTime !== undefined) {
-        video.currentTime = (frameNumber - 1) / fps;
-      }
-    }
+  // Reason-code hints, shown in the panel notice and console.
+  var TDP_HINTS = {
+    OK: null,
+    NO_MODAL_OPEN: "Open a sample to seek from the chart.",
+    ANNOTATE_SURFACE:
+      "Chart seeking needs Explore mode — the Annotate viewer has no video player the panel can drive.",
+    LOOKER_NULL:
+      "No video player is registered for this sample yet. Click the video once, or reopen the sample.",
+    LOOKER_UNINITIALIZED: "Waiting for the video player to finish loading…",
+    LOOKER_DESTROYED:
+      "The video player for this sample was torn down. Reopen the sample.",
+    LOOKER_DETACHED:
+      "The video player is no longer on screen. Reopen the sample.",
+    LOOKER_STALE_SAMPLE:
+      "The registered video player belongs to a different sample. Reopen the sample.",
+    LOOKER_WRONG_CLASS_IMAVID:
+      "This sample renders as an image sequence — the panel took the wrong sync path.",
+    LOOKER_WRONG_CLASS_OTHER: "The open sample is not a native video player.",
+    NO_VIDEO_ELEMENT: "Could not find the modal's video element.",
+    MISSING_UPDATER:
+      "This FiftyOne version changed the video player API — chart seeking is disabled.",
+    UPDATE_BAILED: "The video player rejected the seek (not ready).",
+    SEEK_NO_EFFECT: "The seek did not take effect — the video player ignored it.",
+  };
 
-    // Sync the looker's internal state
-    if (typeof modalLooker.updater === "function") {
-      modalLooker.updater({ frameNumber: frameNumber });
-    }
-
-    // Pause if playing (stay on the seeked frame)
-    if (typeof modalLooker.pause === "function") {
-      modalLooker.pause();
+  // ==========================================================
+  // Small helpers
+  // ==========================================================
+  function tdpIsFn(o, k) {
+    try {
+      return !!o && typeof o[k] === "function";
+    } catch (e) {
+      return false;
     }
   }
+
+  function tdpHasOwn(o, k) {
+    try {
+      return !!o && Object.prototype.hasOwnProperty.call(o, k);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // Modal sample ids can carry a "-modal" suffix (fos recoil/modal.ts).
+  function tdpNormId(id) {
+    if (typeof id !== "string") return null;
+    return id.slice(-6) === "-modal" ? id.slice(0, -6) : id;
+  }
+
+  function tdpSampleIdOf(sample) {
+    if (!sample || typeof sample !== "object") return null;
+    return tdpNormId(sample._id || sample.id || null);
+  }
+
+  function tdpIsAnnotateMode() {
+    try {
+      if (!fos || !fos.jotaiStore || !fos.modalMode) return false;
+      var m = fos.jotaiStore.get(fos.modalMode);
+      return m === "annotate";
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // VideoLooker.getVideo() is just lookerElement.children[0].element.
+  // We walk it ourselves so a renamed/absent getVideo cannot gate the seek.
+  // NOTE: the <video> is NEVER in the DOM — VideoElement.renderSelf always
+  // returns null, so it is a detached decode source drawn onto a canvas.
+  // A document.querySelector fallback is therefore impossible.
+  function tdpFindVideoInLooker(looker) {
+    try {
+      var le = looker.lookerElement;
+      if (!le || !le.children || !le.children.length) return null;
+      for (var i = 0; i < le.children.length; i++) {
+        var c = le.children[i];
+        var el = c && c.element;
+        if (el && el.tagName === "VIDEO") return el;
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  // ==========================================================
+  // tdpClassifyLooker — is this the LIVE looker for the open sample?
+  // Never throws. Never seeks. Returns a verdict + reason code.
+  // ==========================================================
+  function tdpClassifyLooker(looker, openSampleId) {
+    var v = {
+      ok: false,
+      code: null,
+      severity: "fatal",
+      warnings: [],
+      looker: null,
+      video: null,
+      state: null,
+      frameRate: null,
+      duration: null,
+      detail: {},
+    };
+
+    if (!openSampleId) {
+      v.code = "NO_MODAL_OPEN";
+      return v;
+    }
+    // Checked before the null test: it explains WHY the atom is null.
+    if (tdpIsAnnotateMode()) {
+      v.code = "ANNOTATE_SURFACE";
+      return v;
+    }
+    if (!looker) {
+      v.code = "LOOKER_NULL";
+      return v;
+    }
+
+    var st = null;
+    try {
+      st = looker.state;
+    } catch (e) {}
+    if (!st || typeof st !== "object" || !st.config) {
+      v.code = "LOOKER_UNINITIALIZED";
+      v.severity = "transient";
+      return v;
+    }
+    v.state = st;
+    try {
+      v.detail.lookerUuid = looker.uuid || null;
+    } catch (e) {}
+
+    // 1. destroyed — two independent signals
+    var aborted = false;
+    try {
+      aborted = !!(
+        looker.abortController &&
+        looker.abortController.signal &&
+        looker.abortController.signal.aborted
+      );
+    } catch (e) {}
+    if (st.destroyed === true || aborted) {
+      v.code = "LOOKER_DESTROYED";
+      v.detail.stateDestroyed = st.destroyed === true;
+      v.detail.aborted = aborted;
+      return v;
+    }
+
+    // 2. detached from the document
+    var rootEl = null;
+    try {
+      rootEl = looker.lookerElement && looker.lookerElement.element;
+    } catch (e) {}
+    if (rootEl && rootEl.ownerDocument && !rootEl.ownerDocument.contains(rootEl)) {
+      v.code = "LOOKER_DETACHED";
+      return v;
+    }
+
+    // 3. sample identity. looker.sample is authoritative; config.sampleId is
+    // set once at construction and never refreshed, so a mismatch there alone
+    // is only a warning.
+    var lookerSampleId = null;
+    try {
+      lookerSampleId = tdpSampleIdOf(looker.sample);
+    } catch (e) {}
+    var cfgSampleId = tdpNormId(st.config.sampleId);
+    if (lookerSampleId === null) {
+      if (cfgSampleId && cfgSampleId !== openSampleId) {
+        v.code = "LOOKER_STALE_SAMPLE";
+        v.detail.via = "config.sampleId";
+        v.detail.lookerSampleId = cfgSampleId;
+        v.detail.openSampleId = openSampleId;
+        return v;
+      }
+      v.code = "LOOKER_UNINITIALIZED";
+      v.severity = "transient";
+      return v;
+    }
+    if (lookerSampleId !== openSampleId) {
+      v.code = "LOOKER_STALE_SAMPLE";
+      v.detail.via = "looker.sample";
+      v.detail.lookerSampleId = lookerSampleId;
+      v.detail.configSampleId = cfgSampleId;
+      v.detail.openSampleId = openSampleId;
+      return v;
+    }
+    if (cfgSampleId && cfgSampleId !== openSampleId) {
+      v.warnings.push("CONFIG_SAMPLE_ID_STALE");
+    }
+
+    // 4. class, by state shape (constructor.name is minified to junk).
+    //
+    // POSITIVE identification wins. VideoLooker.getInitialState (video.ts:143-165)
+    // always seeds buffers + lockedToSupport + hasPoster + frameNumber, and
+    // ImaVidState has none of those. Testing ImaVid first would misclassify a
+    // real VideoLooker if anything ever planted an ImaVid-ish key on its state.
+    var instOk = null;
+    try {
+      if (fol && typeof fol.VideoLooker === "function") {
+        instOk = looker instanceof fol.VideoLooker;
+      }
+    } catch (e) {}
+    v.detail.instanceofVideoLooker = instOk;
+
+    var looksVideo =
+      tdpHasOwn(st, "buffers") &&
+      tdpHasOwn(st, "lockedToSupport") &&
+      tdpHasOwn(st, "hasPoster") &&
+      tdpHasOwn(st, "frameNumber");
+
+    if (!looksVideo && instOk !== true) {
+      // Not a video looker. Distinguish ImaVid so a routing bug is obvious.
+      var looksImaVid =
+        tdpHasOwn(st, "currentFrameNumber") || tdpHasOwn(st, "bufferManager");
+      v.code = looksImaVid
+        ? "LOOKER_WRONG_CLASS_IMAVID"
+        : "LOOKER_WRONG_CLASS_OTHER";
+      try {
+        v.detail.stateKeys = Object.keys(st).sort().slice(0, 40);
+      } catch (e) {}
+      return v;
+    }
+
+    // 5. the one capability we actually need
+    if (!tdpIsFn(looker, "updater")) {
+      v.code = "MISSING_UPDATER";
+      return v;
+    }
+    if (!tdpIsFn(looker, "subscribeToState")) {
+      v.warnings.push("NO_SUBSCRIBE_TO_STATE");
+    }
+
+    // 6. the <video> (weak hint only — never a gate)
+    var video = null;
+    if (tdpIsFn(looker, "getVideo")) {
+      try {
+        video = looker.getVideo();
+      } catch (e) {}
+    }
+    if (!video || video.tagName !== "VIDEO") {
+      video = tdpFindVideoInLooker(looker);
+      if (video) v.warnings.push("GETVIDEO_MISSING");
+    }
+    if (!video) {
+      v.code = "NO_VIDEO_ELEMENT";
+      return v;
+    }
+
+    v.ok = true;
+    v.severity = "ok";
+    v.code = "OK";
+    v.looker = looker;
+    v.video = video;
+    v.frameRate = st.config.frameRate;
+    v.duration = typeof st.duration === "number" ? st.duration : null;
+    if (v.duration === null) v.warnings.push("VIDEO_METADATA_PENDING");
+    return v;
+  }
+
+  // ==========================================================
+  // Reporting — one console line per distinct problem, plus an
+  // in-panel notice. A 60-event drag must not emit 60 warnings.
+  // ==========================================================
+  var __tdpWarnedOnce = {};
+
+  function tdpResetWarnDedupe() {
+    __tdpWarnedOnce = {};
+  }
+
+  function tdpMakeReport(setNotice) {
+    return {
+      fail: function (code, detail) {
+        var key =
+          code +
+          "|" +
+          (__tdpLive.openSampleId || "-") +
+          "|" +
+          ((detail && detail.lookerUuid) || "-");
+        if (!__tdpWarnedOnce[key]) {
+          __tdpWarnedOnce[key] = true;
+          var payload = {
+            code: code,
+            openSampleId: __tdpLive.openSampleId,
+            detail: detail || {},
+            hint: TDP_HINTS[code] || null,
+          };
+          try {
+            console.warn("[TDP] seek unavailable: " + code, payload);
+          } catch (e) {}
+          try {
+            window.__TDP_LAST_FAILURE = payload;
+          } catch (e) {}
+        }
+        if (typeof setNotice === "function") {
+          setNotice({ code: code, text: TDP_HINTS[code] || code });
+        }
+      },
+      clear: function () {
+        if (typeof setNotice === "function") setNotice(null);
+      },
+    };
+  }
+
+  // ==========================================================
+  // Live-looker snapshot, refreshed by the panel every render.
+  // Read imperatively at seek time so no stale closure is captured.
+  // ==========================================================
+  var __tdpLive = {
+    looker: null,
+    openSampleId: null,
+    fps: null,
+    ts: 0,
+    mounted: false,
+  };
+  var __tdpSeekToken = 0;
+  var TDP_RETRY_DELAYS_MS = [0, 120, 400];
+
+  // ==========================================================
+  // seekNativeVideoToFrame — the ONLY native-video seek path.
+  //
+  // Uses looker.updater({frameNumber}) and NOTHING else:
+  // VideoElement.renderSelf is the sole writer of video.currentTime and
+  // owns its own frameNumber cache. Writing currentTime ourselves would
+  // (a) use the wrong epsilon/frameRate, (b) double-decode, (c) poison
+  // that cache so later syncs no-op, and (d) let the next postProcess()
+  // republish the old frame into the timeline atom our playhead reads.
+  // ==========================================================
+  function tdpApplySeek(v, requestedFrame, report) {
+    var looker = v.looker;
+    var target = requestedFrame;
+    var preLoaded = false;
+    try {
+      preLoaded = !!looker.state.loaded;
+    } catch (e) {}
+
+    // Pause FIRST so the play loop cannot clobber the frame we write.
+    if (tdpIsFn(looker, "pause")) {
+      try {
+        looker.pause();
+      } catch (e) {}
+    }
+
+    var applied = false;
+    try {
+      looker.updater(
+        function (s) {
+          var fr = s.config.frameRate;
+          var n = Math.round(requestedFrame);
+          if (typeof s.duration === "number" && s.duration > 0 && fr > 0) {
+            var count =
+              fol && typeof fol.getFrameNumber === "function"
+                ? fol.getFrameNumber(s.duration, s.duration, fr)
+                : Math.floor(s.duration * fr + 1);
+            n = Math.min(Math.max(1, n), count);
+          } else if (n < 1) {
+            n = 1;
+          }
+          target = n;
+          var patch = { frameNumber: n, seeking: false, playing: false };
+          // mirror seekFn's support handling for clip views
+          if (s.config.support && s.config.support.length === 2) {
+            patch.lockedToSupport =
+              s.lockedToSupport &&
+              n >= s.config.support[0] &&
+              n <= s.config.support[1];
+          }
+          return patch;
+        },
+        function () {
+          applied = true;
+        },
+      );
+    } catch (e) {
+      report.fail("MISSING_UPDATER", { threw: String(e && e.message) });
+      return null;
+    }
+
+    // postUpdate not firing has specific causes (makeUpdate bails before
+    // lookerElement.render(), which is what sets currentTime). The !loaded
+    // case is benign: it renders and returns.
+    if (!applied && preLoaded) {
+      var s2 = {};
+      try {
+        s2 = looker.state || {};
+      } catch (e) {}
+      report.fail("UPDATE_BAILED", {
+        flag: s2.destroyed
+          ? "destroyed"
+          : s2.disabled
+            ? "disabled"
+            : !s2.overlaysPrepared
+              ? "overlaysPrepared"
+              : !s2.windowBBox
+                ? "windowBBox"
+                : "unknown",
+      });
+      return null;
+    }
+    return { target: target, sawPostUpdate: applied };
+  }
+
+  // Post-hoc verification — catches a silent no-op in one click.
+  function tdpVerifySeek(v, target, token, report) {
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () {
+        setTimeout(function () {
+          if (token !== __tdpSeekToken) return; // a newer seek owns the player
+          var st = null;
+          try {
+            st = v.looker.state;
+          } catch (e) {}
+          if (!st || st.destroyed) return; // teardown, not a failure
+          if (st.playing) return; // user hit play; ownership released
+          if (st.frameNumber === target) {
+            report.clear();
+            return;
+          }
+          var fr = st.config && st.config.frameRate;
+          report.fail("SEEK_NO_EFFECT", {
+            target: target,
+            stateFrameNumber: st.frameNumber,
+            currentTime: v.video ? v.video.currentTime : null,
+            expectedTime: fr > 0 ? (target - 1 + 0.01) / fr : null,
+            frameRate: fr,
+            loaded: st.loaded,
+            buffering: st.buffering,
+          });
+        }, 200);
+      });
+    });
+  }
+
+  // Acquire with a bounded retry: setModalLooker runs in a post-paint
+  // effect and Suspense can widen that window arbitrarily.
+  function seekNativeVideoToFrame(requestedFrame, report) {
+    var token = ++__tdpSeekToken;
+    var expectedSampleId = __tdpLive.openSampleId;
+    var attempt = 0;
+
+    function step() {
+      if (token !== __tdpSeekToken) return; // superseded by a newer click
+      if (__tdpLive.openSampleId !== expectedSampleId) return; // navigated away
+      var v = tdpClassifyLooker(__tdpLive.looker, expectedSampleId);
+      if (v.ok) {
+        if (v.warnings.length) tdpLog("seek warnings:", v.warnings, v.detail);
+        var res = tdpApplySeek(v, requestedFrame, report);
+        if (res) {
+          window.__TDP_LAST_SEEK = {
+            frame: res.target,
+            status: "sent",
+            code: "OK",
+          };
+          tdpLog("seek ->", res.target);
+          tdpVerifySeek(v, res.target, token, report);
+        }
+        return;
+      }
+      if (
+        v.severity === "transient" &&
+        attempt < TDP_RETRY_DELAYS_MS.length - 1
+      ) {
+        attempt++;
+        setTimeout(step, TDP_RETRY_DELAYS_MS[attempt]);
+        return;
+      }
+      window.__TDP_LAST_SEEK = {
+        frame: requestedFrame,
+        status: "refused",
+        code: v.code,
+      };
+      report.fail(v.code, v.detail);
+    }
+
+    step();
+  }
+
+  // ==========================================================
+  // window.__tdpSeekDoctor() — read-only console self-test.
+  // Reports whether the panel COULD seek right now, and which
+  // precondition fails if not.
+  // ==========================================================
+  window.__tdpSeekDoctor = function () {
+    var out = { checks: [], verdict: null };
+    function chk(name, pass, info) {
+      out.checks.push({ check: name, pass: !!pass, info: info });
+      return !!pass;
+    }
+
+    if (
+      !chk("globals.__fos__", !!fos) ||
+      !chk("globals.__fol__", !!fol) ||
+      !chk("globals.__fopb__", !!fopb)
+    ) {
+      out.verdict = "GLOBALS_MISSING";
+      try {
+        console.table(out.checks);
+      } catch (e) {}
+      return out;
+    }
+    chk("timeline.readHook", HAS_TIMELINE_HOOK);
+    chk("timeline.atoms", HAS_TIMELINE_ATOMS);
+
+    var age = __tdpLive.ts ? Date.now() - __tdpLive.ts : null;
+    if (!chk("panel.mounted", !!__tdpLive.mounted, { lastRenderAgeMs: age })) {
+      out.verdict = "PANEL_NOT_MOUNTED";
+      try {
+        console.table(out.checks);
+      } catch (e) {}
+      return out;
+    }
+    chk("modal.open", !!__tdpLive.openSampleId, {
+      openSampleId: __tdpLive.openSampleId,
+    });
+    chk("modal.exploreMode", !tdpIsAnnotateMode());
+    chk("atom.modalLooker", !!__tdpLive.looker);
+
+    var v = tdpClassifyLooker(__tdpLive.looker, __tdpLive.openSampleId);
+    out.verdict = v.code;
+    out.canSeek = v.ok;
+    out.warnings = v.warnings;
+    out.detail = v.detail;
+    out.hint = TDP_HINTS[v.code] || null;
+
+    var L = __tdpLive.looker;
+    if (L) {
+      var st = null;
+      try {
+        st = L.state;
+      } catch (e) {}
+      out.looker = {
+        sampleId: (function () {
+          try {
+            return tdpSampleIdOf(L.sample);
+          } catch (e) {
+            return null;
+          }
+        })(),
+        configSampleId: st && st.config ? st.config.sampleId : null,
+        destroyed: st ? st.destroyed : null,
+        loaded: st ? st.loaded : null,
+        duration: st ? st.duration : null,
+        frameNumber: st ? st.frameNumber : undefined,
+        currentFrameNumber: st ? st.currentFrameNumber : undefined,
+        frameRate: st && st.config ? st.config.frameRate : null,
+        methods: {
+          getVideo: typeof L.getVideo,
+          updater: typeof L.updater,
+          pause: typeof L.pause,
+          subscribeToState: typeof L.subscribeToState,
+        },
+        videoFromWalk: !!tdpFindVideoInLooker(L),
+      };
+    }
+    out.lastSeek = window.__TDP_LAST_SEEK || null;
+    out.lastFailure = window.__TDP_LAST_FAILURE || null;
+    try {
+      console.table(out.checks);
+      console.log("[TDP] doctor verdict:", out.verdict, out);
+    } catch (e) {}
+    return out;
+  };
 
   // ==========================================================
   // Utility: seekImaVidToFrame
@@ -2135,6 +2782,27 @@
     var isCarousel = videoState.isCarousel;
     var setDynamicGroupIndex = videoState.setDynamicGroupIndex;
     var setImaVidFrameNumber = videoState.setImaVidFrameNumber;
+    var isNative = videoState.isNative;
+    var syncStatus = videoState.syncStatus;
+
+    // --- Sync notice (fail loudly instead of silently doing nothing) ---
+    var _notice = useState(null);
+    var seekNotice = _notice[0];
+    var setSeekNotice = _notice[1];
+    var seekReport = React.useMemo(
+      function () {
+        return tdpMakeReport(setSeekNotice);
+      },
+      [setSeekNotice],
+    );
+    // Clear stale notices when the open sample changes.
+    useEffect(
+      function () {
+        setSeekNotice(null);
+        tdpResetWarnDedupe();
+      },
+      [videoState.timelineName],
+    );
 
     // --- Carousel mode state ---
     var _carouselFrame = useState(1);
@@ -2557,15 +3225,28 @@
       });
     }, []);
 
-    // --- Chart → Video seeking ---
-    var fpsForSeek = 30;
+    // --- Display frame rate (timestamps only; seeking needs no fps) ---
+    // Prefer the App's own value — it is exactly what the looker uses as
+    // config.frameRate — and fall back to the Python operator's metadata.
+    var appFrameRate = null;
+    try {
+      if (window.recoil && window.recoil.useRecoilValueLoadable && fos.modalSample) {
+        var msL = window.recoil.useRecoilValueLoadable(fos.modalSample);
+        if (msL && msL.state === "hasValue" && msL.contents) {
+          appFrameRate = msL.contents.frameRate || null;
+        }
+      }
+    } catch (e) {}
+
+    var pyFps = 30;
     for (var fi = 0; fi < charts.length; fi++) {
       var fData = dataStoreRef.current[chartKey(charts[fi].field, charts[fi].type)];
       if (fData) {
-        fpsForSeek = fData.fps || 30;
+        pyFps = fData.fps || 30;
         break;
       }
     }
+    var displayFps = appFrameRate || pyFps;
 
     var handleFrameSeek = useCallback(
       function (frame) {
@@ -2591,11 +3272,11 @@
           // ImaVid (non-dynamic-group)
           seekImaVidToFrame(frame);
         } else {
-          // Native video
-          seekVideoToFrame(frame, modalLooker, fpsForSeek);
+          // Native video — validated looker + updater(), never currentTime.
+          seekNativeVideoToFrame(frame, seekReport);
         }
       },
-      [isDynamicGroup, isCarousel, isImaVid, setDynamicGroupIndex, setModalSample, modalLooker, fpsForSeek],
+      [isDynamicGroup, isCarousel, isImaVid, setDynamicGroupIndex, setModalSample, seekReport],
     );
 
     // --- Derive display info from first loaded chart ---
@@ -2610,6 +3291,17 @@
       }
     }
     var effectiveFrame = isCarousel ? carouselFrame : frameNumber;
+
+    // --- Sync status → user-visible notice ---
+    // A seek failure (seekNotice) outranks a passive read-side status.
+    var syncNoticeText = null;
+    if (seekNotice) {
+      syncNoticeText = seekNotice.text;
+    } else if (isNative && syncStatus === "unsupported-surface") {
+      syncNoticeText = TDP_HINTS.ANNOTATE_SURFACE;
+    } else if (isNative && syncStatus === "waiting") {
+      syncNoticeText = "Waiting for the video player…";
+    }
 
     // --- Render: Field discovery loading ---
     if (fieldsLoading) {
@@ -2751,6 +3443,39 @@
           }),
         ),
       ),
+      // Sync notice — says plainly why playback sync is unavailable
+      syncNoticeText
+        ? h(
+            "div",
+            {
+              style: {
+                display: "flex",
+                alignItems: "center",
+                gap: "8px",
+                padding: "5px 12px",
+                backgroundColor: "#2A1F0A",
+                borderBottom: "1px solid #4A3813",
+                fontSize: "11px",
+                fontFamily: "monospace",
+                color: "#FFB74D",
+              },
+            },
+            h("span", { style: { flex: 1 } }, syncNoticeText),
+            seekNotice
+              ? h(
+                  "span",
+                  {
+                    onClick: function () {
+                      setSeekNotice(null);
+                    },
+                    style: { cursor: "pointer", padding: "0 4px", opacity: 0.8 },
+                    title: "Dismiss",
+                  },
+                  "✕",
+                )
+              : null,
+          )
+        : null,
       // Scrollable chart container
       h(
         "div",
@@ -2824,7 +3549,7 @@
                 onFrameSeek: handleFrameSeek,
                 width: containerWidth,
                 useFrameNumber: isDynamicGroup ? true : useFrameNumberSetting,
-                fps: fpsForSeek,
+                fps: displayFps,
               });
             }),
       ),
@@ -2846,14 +3571,16 @@
         h(
           Typography,
           { variant: "body2", sx: { color: "#8F8D8B", fontFamily: "monospace" } },
-          (isDynamicGroup || useFrameNumberSetting)
-            ? "Frame " + effectiveFrame + " / " + (statusTotalFrames || "?")
-            : formatTimestamp(effectiveFrame, fpsForSeek) + " / " + formatTimestamp(statusTotalFrames || 1, fpsForSeek),
+          effectiveFrame < 1
+            ? "Frame \u2014 / " + (statusTotalFrames || "?")
+            : (isDynamicGroup || useFrameNumberSetting)
+              ? "Frame " + effectiveFrame + " / " + (statusTotalFrames || "?")
+              : formatTimestamp(effectiveFrame, displayFps) + " / " + formatTimestamp(statusTotalFrames || 1, displayFps),
         ),
         h(
           Typography,
           { variant: "body2", sx: { color: "#8F8D8B", fontFamily: "monospace" } },
-          (firstData ? firstData.fps : "?") +
+          (displayFps ? Math.round(displayFps * 1000) / 1000 : "?") +
             " FPS \u00B7 " +
             charts.length +
             (charts.length === 1 ? " chart" : " charts"),

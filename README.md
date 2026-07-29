@@ -53,6 +53,18 @@ Opens in the modal view alongside the video player. Features:
 6. Play the video — the blue line tracks the current frame
 7. Click or drag on the chart to seek the video to any frame
 
+> **Explore mode only.** Playback sync requires the modal's **Explore** tab. In
+> **Annotate** mode FiftyOne renders a different video surface that exposes no player
+> the panel can drive, so the panel hides the playhead and shows a notice rather than
+> silently doing nothing. The modal remembers its last mode *per dataset*, so a
+> deployment can open straight into Annotate.
+>
+> Seeking native video relies on an internal FiftyOne API — there is no public one
+> (see `PLUGIN_IMPLEMENTATION.md` → "Supported vs unsupported surface"). If an upgrade
+> changes it, the panel reports the reason instead of failing quietly. For diagnosis,
+> run `window.__tdpSeekDoctor()` in the browser console to see which precondition
+> fails, or set `window.__TDP_DEBUG = true` for verbose sync tracing.
+
 ### Dynamically grouped image datasets
 
 1. Create a dynamic group view (e.g., `dataset.group_by("scene_token", order_by="timestamp")`)
