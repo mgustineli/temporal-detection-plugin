@@ -135,31 +135,50 @@ var isCarousel = isDynamicGroup && dynamicGroupsViewMode === "carousel";
 
 ### Native Video — Bidirectional Sync
 
-> Rewritten 2026-07-29. The previous implementation read and wrote through
-> `fos.modalLooker` exclusively. That atom is **structurally unreliable** (see
-> "Why `modalLooker` cannot be trusted" below), which broke sync on real FOE
-> deployments while still working on a local standalone server.
+> **Corrected 2026-07-29.** An earlier revision of this section claimed the old
+> implementation "broke sync on real FOE deployments." **That was the wrong root
+> cause** — the same species of error as the three corrected in "Why other
+> approaches don't work" below, so it is called out plainly here.
+>
+> What actually happened: sync was reported broken on a deployment while working
+> locally. The deployment's modal was in **Annotate** mode, which renders
+> `VideoAnnotationSurface` (Lighter/PIXI) and **creates no looker at all**. Because
+> nothing ever clears `fos.modalLooker`, the atom still held a **stale
+> `ImaVidLooker` from earlier NuScenes testing** — betrayed by `config.frameRate: 30`,
+> the `dynamicGroupsTargetFrameRate ?? 30` default (`state/src/recoil/selectors.ts:182`,
+> applied at `useCreateLooker.ts:263`), where the real video sample is `29.667`.
+> `updater()` is a generic state merge, so writing `{frameNumber}` onto that ImaVid
+> looker (which uses `currentFrameNumber`) mutated state while nothing rendered —
+> a silent no-op that looked like a code bug.
+>
+> The original read/seek code was fine **in Explore mode** and is what this section
+> still describes. What changed is that the looker is now **validated before use**
+> and failures are **reported**, so this class of problem announces itself instead
+> of failing silently.
 
-**Video → Chart** — uses the *supported* playback timeline, not the looker.
-`VideoLooker.postProcess()` publishes its frame number into a jotai atom on every
-frame (`looker/src/lookers/video.ts:382-387`, gated on `config.enableTimeline`,
-which the modal sets `true`). The intended reader is `__fopb__.useFrameNumber()`
-(`playback/src/lib/timeline/use-frame-number.ts`):
+**Video → Chart** — `subscribeToState` on a **validated** looker:
 
 ```js
-var names = timelineNames(openSampleId, groupId);
-var frame = useFrameNumberSafe(names.lookerName);   // -1 = timeline not initialized
+var verdict = tdpClassifyLooker(modalLooker, openSampleId);
+if (!verdict.ok) { /* show notice, frameNumber = -1 */ }
+else {
+  modalLooker.subscribeToState("frameNumber", …);
+  modalLooker.subscribeToState("playing", …);
+}
 ```
 
-Two names matter: `postProcess` always writes `timeline-${config.sampleId}`, while
-`TimelineController` *creates* the group-aware name (`timeline-${groupId}` when
-grouped). We read the looker-written name first, then the app name, then the raw
-atom. `-1` is passed straight through — every chart already guards on
-`currentFrame >= 1`, so the playhead hides instead of lying about frame 1.
+The validation is the point. Previously the plugin subscribed to *anything* with a
+`subscribeToState` method, so a stale looker drove a phantom playhead.
 
-Playing state comes from `__fopb__.getPlayheadStateAtom(name)`. We deliberately do
-**not** call `__fopb__.useTimeline()`, whose effect calls `refresh()` and fans
-`renderFrame` out to subscribers.
+When sync is unavailable, `frameNumber` is `-1`: every chart already guards on
+`currentFrame >= 1`, so the playhead hides rather than lying about frame 1.
+
+> **Considered and reverted:** reading the frame from the playback timeline
+> (`__fopb__.useFrameNumber()`, which `SchemaIO/FrameLoaderView.tsx:86-99` uses).
+> It works, but it adds a dependency on `config.enableTimeline` being true — the
+> frame only reaches that atom via `VideoLooker.postProcess()`
+> (`lookers/video.ts:382-387`) — without buying anything, since a live looker has to
+> exist for seeking regardless. Direct subscription is fewer moving parts.
 
 **Chart → Video** — `updater({ frameNumber })` and nothing else:
 
@@ -174,13 +193,18 @@ looker.updater(function (s) {       // functional: clamp against the looker's ow
 writer (`looker/src/elements/video.ts:749-752`) and owns a private `this.frameNumber`
 cache. An external write (a) uses the wrong epsilon — FiftyOne uses
 `getTime = (f - 1 + 0.01) / frameRate` (`elements/util.ts:107`), and the `+0.01`
-exists because the inverse is `Math.floor(time*rate + 1)`; (b) uses the wrong rate
-(the Python operator reports `metadata.frame_rate`, e.g. `29.667`, while the looker
-uses `config.frameRate`, e.g. `30`); (c) double-decodes; (d) poisons that cache so
-later syncs silently no-op; and (e) lets the next `postProcess()` republish the old
-frame into the very atom our playhead now reads.
+exists because the inverse is `Math.floor(time*rate + 1)`, so a boundary value can
+floor one frame early; (b) double-decodes; and (c) poisons that cache — `renderSelf`
+only re-syncs when `this.frameNumber !== frameNumber`, so an external write can leave
+the two in agreement and the element never gets pulled back.
 
 Passing a **frame number** removes frame-rate conversion from the plugin entirely.
+
+> **Not a real bug, for the record:** an earlier revision also claimed a frame-rate
+> mismatch here (operator `29.667` vs looker `30`). The `30` came from the stale
+> ImaVid looker described above, not from a live video looker. Both values trace to
+> `metadata.frame_rate`, so there was never a mismatch for a correctly-identified
+> sample.
 
 **Every seek is validated first** (`tdpClassifyLooker`) and **verified after**
 (2×rAF, then compare `state.frameNumber` to the target). A failure produces a reason
@@ -309,12 +333,12 @@ if (targetSampleId) {
 
 ### Supported vs unsupported surface
 
-| Direction | Status | Mechanism |
+| Direction | Status | What we use |
 |---|---|---|
-| Read current frame | **Supported** | `__fopb__.useFrameNumber()`; in-repo precedent `SchemaIO/components/FrameLoaderView.tsx:86-99` |
-| Read play/pause | **Supported** | `__fopb__.getPlayheadStateAtom()` |
+| Read current frame / play state | public method on an internal object | `looker.subscribeToState()` (`abstract.ts:253`) on a validated looker. A supported alternative exists — `__fopb__.useFrameNumber()`, per `SchemaIO/FrameLoaderView.tsx:86-99` — deliberately not used; see the note above. |
 | Seek ImaVid | **Supported** | `dispatchTimelineSetFrameNumberEvent` — ImaVid *does* subscribe with `renderFrame` |
-| **Seek native video** | **UNSUPPORTED** | no public API exists; we use `looker.updater()`, which is declared `protected` (`lookers/abstract.ts:118`). `VideoLooker` has no public `seek()`/`setFrameNumber`. |
+| **Seek native video** | **UNSUPPORTED** | no public API exists; we use `looker.updater()`, declared `protected` (`lookers/abstract.ts:118`). `VideoLooker` has no public `seek()`/`setFrameNumber`. |
+| Any sync in **Annotate** mode | **IMPOSSIBLE** | `VideoAnnotationSurface` creates no looker and registers no timeline seek callbacks. The panel detects this (`fos.modalMode`) and says so. |
 
 **Known FOE gap:** native video is the only modal surface whose timeline is
 *write-only* — ImaVid registers `renderFrame` + seek callbacks, native video doesn't.
@@ -328,8 +352,9 @@ internal, guarded with `typeof` checks and a visible failure notice.
 |---|---|---|
 | `looker.updater` (`protected`) | the seek | `MISSING_UPDATER` notice; seeking disabled |
 | `looker.lookerElement` (`protected`) | liveness + `<video>` walk | falls back to `config.sampleId` comparison |
-| `fos.modalLooker` | seek target only (never the read path) | every use validated; refusal is visible |
+| `fos.modalLooker` | read + seek target | every use validated first; refusal is visible, never silent |
 | `looker.state.{destroyed,loaded,config,buffers,…}` | classification | over/under-strict validation → one notice state |
+| `fos.modalMode` (jotai) | Annotate-mode detection | gate is lost, so Annotate degrades to a generic "no looker" notice |
 
 ## Data Flow
 
