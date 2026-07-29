@@ -33,26 +33,12 @@
   var foo = window.__foo__;
   var fop = window.__fop__;
   var mui = window.__mui__;
-  var fopb = window.__fopb__ || null; // @fiftyone/playback (timeline)
   var fol = window.__fol__ || null; // @fiftyone/looker (class identity)
 
   // jotai is NOT externalized to plugins — never bundle it. fos.jotaiStore is
-  // the same module-global default store that VideoLooker writes frames into.
+  // the app's module-global default store, so a plugin reading through it sees
+  // the same values the app does. Used here only to read `fos.modalMode`.
   var jotaiStore = (fos && fos.jotaiStore) || null;
-
-  // Probed once so hook counts can never change between renders.
-  var HAS_TIMELINE_HOOK = !!(fopb && typeof fopb.useFrameNumber === "function");
-  var HAS_TIMELINE_ATOMS = !!(
-    fopb &&
-    jotaiStore &&
-    typeof fopb.getFrameNumberAtom === "function" &&
-    typeof fopb.getPlayheadStateAtom === "function"
-  );
-  var useFrameNumberSafe = HAS_TIMELINE_HOOK
-    ? fopb.useFrameNumber
-    : function () {
-        return -1;
-      };
 
   var Box = mui.Box;
   var Typography = mui.Typography;
@@ -142,27 +128,6 @@
     return m + ":" + (s < 10 ? "0" : "") + s;
   }
 
-  // ==========================================================
-  // Timeline names.
-  // VideoLooker.postProcess() always writes `timeline-${config.sampleId}`,
-  // while TimelineController CREATES the group-aware name. Those differ for
-  // grouped video, so we read the looker-written name first.
-  // ==========================================================
-  function timelineNames(sampleId, groupId) {
-    var appName =
-      fopb && typeof fopb.getTimelineNameFromSampleAndGroupId === "function"
-        ? fopb.getTimelineNameFromSampleAndGroupId(sampleId, groupId)
-        : groupId
-          ? "timeline-" + groupId
-          : sampleId
-            ? "timeline-" + sampleId
-            : "fo-timeline-global";
-    return {
-      appName: appName,
-      lookerName: sampleId ? "timeline-" + sampleId : appName,
-    };
-  }
-
   // Subscribe to a jotai atom through the app's store (no jotai dependency).
   function useJotaiAtomValue(atom) {
     var _s = useState(function () {
@@ -226,63 +191,26 @@
     var _s = useState(0);
     var forceUpdate = _s[1];
 
-    // ---- native-video sync via the supported playback timeline ----
+    // ---- native-video sync inputs ----
     // These hooks are UNCONDITIONAL so hook order is identical in all modes.
     var openSampleId = useRecoilValue(fos.nullableModalSampleId);
-    var groupId = useRecoilValue(fos.groupId);
-    var names = React.useMemo(
-      function () {
-        return timelineNames(openSampleId, groupId);
-      },
-      [openSampleId, groupId],
-    );
 
-    // -1 means "that timeline is not initialized" (use-frame-number.ts).
-    var frameFromLooker = useFrameNumberSafe(names.lookerName);
-    var frameFromApp = useFrameNumberSafe(names.appName);
-
-    // Fallback for the pre-load window and for grouped video, where the
-    // looker writes a name that was never initialized.
-    var rawFrameAtom = React.useMemo(
-      function () {
-        return HAS_TIMELINE_ATOMS ? fopb.getFrameNumberAtom(names.lookerName) : null;
-      },
-      [names.lookerName],
-    );
-    var rawFrame = useJotaiAtomValue(rawFrameAtom);
-
-    var playheadAtom = React.useMemo(
-      function () {
-        return HAS_TIMELINE_ATOMS ? fopb.getPlayheadStateAtom(names.appName) : null;
-      },
-      [names.appName],
-    );
-    var playhead = useJotaiAtomValue(playheadAtom);
+    // Annotate mode renders a Lighter surface that creates no looker at all,
+    // so gate on the mode rather than inferring it from a missing looker.
+    var modalMode = useJotaiAtomValue((fos && fos.modalMode) || null);
 
     var isNative = !isImaVid && !isDynamicGroup;
 
-    // Resolve the native frame, best source first.
-    var nativeFrame = -1;
-    var nativeStatus = "ok";
-    if (frameFromLooker > 0) {
-      nativeFrame = frameFromLooker;
-    } else if (frameFromApp > 0) {
-      nativeFrame = frameFromApp;
-    } else if (typeof rawFrame === "number" && rawFrame >= 1) {
-      nativeFrame = rawFrame;
-      nativeStatus = "degraded-atom";
-    } else {
-      nativeStatus = "waiting";
-    }
-
-    // Annotate mode renders a Lighter surface with no looker at all, and the
-    // timeline atom keeps serving the LAST explore frame — so gate on the mode,
-    // not on the atom, or the playhead silently lies.
-    var modalMode = useJotaiAtomValue((fos && fos.modalMode) || null);
-    if (isNative && modalMode === "annotate") {
-      nativeFrame = -1;
-      nativeStatus = "unsupported-surface";
-    }
+    // Why the frame is read from the looker and not the playback timeline:
+    // `looker.subscribeToState` is a direct subscription that works whenever a
+    // live VideoLooker exists. The timeline atom only receives frames from
+    // VideoLooker.postProcess() when `config.enableTimeline` is true, which adds
+    // a dependency without buying anything here — the looker has to exist for
+    // seeking anyway. Validating the looker (below) is what actually fixed the
+    // silent failures, not changing where the frame is read from.
+    var _sync = useState("ok");
+    var nativeStatus = _sync[0];
+    var setNativeStatus = _sync[1];
 
     // Keep the module-level snapshot fresh for the imperative seek path.
     __tdpLive.looker = modalLooker;
@@ -334,16 +262,72 @@
           return;
         }
 
-        // Path 4 (native video) is no longer handled here — it reads the
-        // playback timeline above instead of subscribing to the looker, so a
-        // null/stale/destroyed looker can no longer freeze the playhead.
+        // Path 4: native video — subscribe to looker state, but ONLY to a
+        // looker that is verified live for the open sample. Subscribing to
+        // anything with a `subscribeToState` method is what let a stale
+        // (often destroyed, sometimes ImaVid) looker drive a phantom playhead.
+        if (modalMode === "annotate") {
+          // No looker exists on this surface; don't show a stale frame.
+          setNativeStatus("unsupported-surface");
+          stateRef.current = { playing: false, frameNumber: -1 };
+          forceUpdate(function (n) {
+            return n + 1;
+          });
+          return;
+        }
+
+        var verdict = tdpClassifyLooker(modalLooker, openSampleId);
+        if (!verdict.ok) {
+          setNativeStatus(
+            verdict.severity === "transient" ? "waiting" : "no-looker",
+          );
+          stateRef.current = { playing: false, frameNumber: -1 };
+          forceUpdate(function (n) {
+            return n + 1;
+          });
+          return;
+        }
+
+        setNativeStatus("ok");
+        stateRef.current = {
+          playing: modalLooker.state.playing,
+          frameNumber: modalLooker.state.frameNumber,
+        };
+        forceUpdate(function (n) {
+          return n + 1;
+        });
+
+        var unsub1 = modalLooker.subscribeToState("playing", function (v) {
+          stateRef.current = {
+            playing: v,
+            frameNumber: stateRef.current.frameNumber,
+          };
+          forceUpdate(function (n) {
+            return n + 1;
+          });
+        });
+
+        var unsub2 = modalLooker.subscribeToState("frameNumber", function (v) {
+          stateRef.current = {
+            playing: stateRef.current.playing,
+            frameNumber: v,
+          };
+          forceUpdate(function (n) {
+            return n + 1;
+          });
+        });
+
+        return function () {
+          unsub1();
+          unsub2();
+        };
       },
-      [isDynamicGroup, isCarousel, dynamicGroupIndex, isImaVid, imaVidFrameNumber, imaVidPlaying],
+      [isDynamicGroup, isCarousel, dynamicGroupIndex, isImaVid, imaVidFrameNumber, imaVidPlaying, modalLooker, openSampleId, modalMode],
     );
 
     return {
-      playing: isNative ? playhead === "playing" : stateRef.current.playing,
-      frameNumber: isNative ? nativeFrame : stateRef.current.frameNumber,
+      playing: stateRef.current.playing,
+      frameNumber: stateRef.current.frameNumber,
       modalLooker: modalLooker,
       isImaVid: isImaVid,
       isDynamicGroup: isDynamicGroup,
@@ -352,7 +336,7 @@
       setImaVidFrameNumber: setImaVidFrameNumber,
       isNative: isNative,
       syncStatus: isNative ? nativeStatus : "ok",
-      timelineName: names.lookerName,
+      openSampleId: openSampleId,
     };
   }
 
@@ -852,19 +836,14 @@
       return !!pass;
     }
 
-    if (
-      !chk("globals.__fos__", !!fos) ||
-      !chk("globals.__fol__", !!fol) ||
-      !chk("globals.__fopb__", !!fopb)
-    ) {
+    if (!chk("globals.__fos__", !!fos) || !chk("globals.__fol__", !!fol)) {
       out.verdict = "GLOBALS_MISSING";
       try {
         console.table(out.checks);
       } catch (e) {}
       return out;
     }
-    chk("timeline.readHook", HAS_TIMELINE_HOOK);
-    chk("timeline.atoms", HAS_TIMELINE_ATOMS);
+    chk("state.jotaiStore", !!jotaiStore);
 
     var age = __tdpLive.ts ? Date.now() - __tdpLive.ts : null;
     if (!chk("panel.mounted", !!__tdpLive.mounted, { lastRenderAgeMs: age })) {
@@ -2801,7 +2780,7 @@
         setSeekNotice(null);
         tdpResetWarnDedupe();
       },
-      [videoState.timelineName],
+      [videoState.openSampleId],
     );
 
     // --- Carousel mode state ---
@@ -3301,6 +3280,8 @@
       syncNoticeText = TDP_HINTS.ANNOTATE_SURFACE;
     } else if (isNative && syncStatus === "waiting") {
       syncNoticeText = "Waiting for the video player…";
+    } else if (isNative && syncStatus === "no-looker") {
+      syncNoticeText = TDP_HINTS.LOOKER_NULL;
     }
 
     // --- Render: Field discovery loading ---
