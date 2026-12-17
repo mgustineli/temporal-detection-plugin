@@ -11,7 +11,7 @@
 //
 // Hand-written UMD (no build step). Uses FiftyOne globals:
 //   __fos__ (state), __foo__ (operators), __fop__ (plugins),
-//   __mui__ (MUI), React, recoil
+//   __fopb__ (scene clock + timeline, 2.26+), __mui__ (MUI), React, recoil
 // ============================================================
 
 (function () {
@@ -34,6 +34,24 @@
   var fop = window.__fop__;
   var mui = window.__mui__;
   var fol = window.__fol__ || null; // @fiftyone/looker (class identity)
+  var fopb = window.__fopb__ || null; // @fiftyone/scene + @fiftyone/timeline
+
+  // FiftyOne 2.26+ draws the sample page without lookers: `fos.modalLooker`
+  // is always null. A shared clock plays the sample, the footer's timeline
+  // host takes seek requests from anywhere (`requestTimelineSeek`), and it
+  // publishes every committed frame to the default timeline that
+  // `useFrameNumber()` reads — the path the App's own Plot tile uses. Native
+  // video and dynamic groups (paginated or on the timeline) all run on it.
+  // Older versions keep the looker path below. Decided once at load, so the
+  // panel's hook order never changes.
+  var HAS_CLOCK = !!(
+    fopb &&
+    typeof fopb.requestTimelineSeek === "function" &&
+    typeof fopb.useFrameNumber === "function" &&
+    typeof fopb.useDefaultTimelineName === "function" &&
+    typeof fopb.getPlayheadStateAtom === "function" &&
+    typeof fopb.getTimelineConfigAtom === "function"
+  );
 
   // jotai is NOT externalized to plugins — never bundle it. fos.jotaiStore is
   // the app's module-global default store, so a plugin reading through it sees
@@ -102,17 +120,19 @@
     return field + ":" + (type || "count");
   }
 
-  // Format frame number as timestamp (M:SS.s or H:MM:SS.s)
-  function formatTimestamp(frame, fps) {
+  // Format frame number as timestamp (M:SS.ss or H:MM:SS.ss). Hundredths by
+  // default, matching the App's timeline readout ("0:01.65"); axis ticks pass 1.
+  function formatTimestamp(frame, fps, decimals) {
     if (!fps || fps <= 0) return String(frame);
+    var d = decimals === undefined ? 2 : decimals;
     var seconds = (frame - 1) / fps;
     var h = Math.floor(seconds / 3600);
     var m = Math.floor((seconds % 3600) / 60);
     var s = seconds % 60;
     if (h > 0) {
-      return h + ":" + (m < 10 ? "0" : "") + m + ":" + (s < 10 ? "0" : "") + s.toFixed(1);
+      return h + ":" + (m < 10 ? "0" : "") + m + ":" + (s < 10 ? "0" : "") + s.toFixed(d);
     }
-    return m + ":" + (s < 10 ? "0" : "") + s.toFixed(1);
+    return m + ":" + (s < 10 ? "0" : "") + s.toFixed(d);
   }
 
   // Format for tick labels (less precision)
@@ -126,6 +146,108 @@
       return h + ":" + (m < 10 ? "0" : "") + m + ":" + (s < 10 ? "0" : "") + s;
     }
     return m + ":" + (s < 10 ? "0" : "") + s;
+  }
+
+  // X-axis ticks: about `divisions` steps from frame 1, ending on the last
+  // frame. A last step shorter than half a step replaces the tick before it,
+  // so two labels never print on top of each other.
+  function buildXTicks(totalFrames, divisions) {
+    var total = Math.max(totalFrames, 1);
+    var step = Math.max(1, Math.floor(total / divisions));
+    var ticks = [];
+    for (var f = 1; f <= total; f += step) ticks.push(f);
+    var last = ticks[ticks.length - 1];
+    if (last !== total) {
+      if (ticks.length > 1 && total - last < step / 2) {
+        ticks[ticks.length - 1] = total;
+      } else {
+        ticks.push(total);
+      }
+    }
+    return { ticks: ticks, step: step };
+  }
+
+  // Tick label: frame number, or a timestamp with tenths when ticks are
+  // under a second apart (whole seconds would repeat: "0:00 0:00 0:01").
+  function formatTick(frame, fps, stepFrames, useFrameNumber) {
+    if (useFrameNumber) return String(frame);
+    if (fps > 0 && stepFrames / fps < 1) return formatTimestamp(frame, fps, 1);
+    return formatTimestampTick(frame, fps);
+  }
+
+  // Index of the entry in sorted `frames` closest to `frame`.
+  function nearestIndex(frames, frame) {
+    var lo = 0;
+    var hi = frames.length - 1;
+    if (hi < 0) return -1;
+    while (lo < hi) {
+      var mid = (lo + hi) >> 1;
+      if (frames[mid] < frame) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0 && frame - frames[lo - 1] <= frames[lo] - frame) return lo - 1;
+    return lo;
+  }
+
+  // Tooltip values keep their precision (a signal around 0.0012 must not
+  // read 0.00), trimmed to 5 significant digits.
+  function formatTooltipValue(v) {
+    if (v === null || v === undefined) return "—";
+    if (typeof v !== "number") return String(v);
+    if (Number.isInteger(v)) return String(v);
+    return String(parseFloat(v.toPrecision(5)));
+  }
+
+  // "Frame 57", or "0:01.9 · frame 57" when the App shows timestamps.
+  function formatHoverFrame(frame, fps, useFrameNumber) {
+    if (useFrameNumber) return "Frame " + frame;
+    return formatTimestamp(frame, fps) + " · frame " + frame;
+  }
+
+  // A click or drag on a chart: every position seeks with scrubbing=true,
+  // and the release settles on the last one (scrubbing=false).
+  function beginSeekDrag(e, svgEl, frameFromMouseX, onFrameSeek) {
+    if (!svgEl) return;
+    e.preventDefault();
+    var last = frameFromMouseX(e.clientX, svgEl);
+    onFrameSeek(last, true);
+    var move = function (ev) {
+      last = frameFromMouseX(ev.clientX, svgEl);
+      onFrameSeek(last, true);
+    };
+    var up = function () {
+      document.removeEventListener("mousemove", move);
+      document.removeEventListener("mouseup", up);
+      onFrameSeek(last, false);
+    };
+    document.addEventListener("mousemove", move);
+    document.addEventListener("mouseup", up);
+  }
+
+  // Floating tooltip, portaled to <body> so it overlays the other charts.
+  function hoverTooltip(clientX, clientY, rows) {
+    return window.ReactDOM.createPortal(
+      h(
+        "div",
+        {
+          style: {
+            position: "fixed",
+            left: clientX + 12 + "px",
+            top: clientY - 10 + "px",
+            backgroundColor: "rgba(0,0,0,0.92)",
+            border: "1px solid #404040",
+            borderRadius: "4px",
+            padding: "6px 10px",
+            pointerEvents: "none",
+            zIndex: 99999,
+            whiteSpace: "nowrap",
+            fontFamily: "monospace",
+          },
+        },
+        rows,
+      ),
+      document.body,
+    );
   }
 
   // Subscribe to a jotai atom through the app's store (no jotai dependency).
@@ -156,12 +278,49 @@
   }
 
   // ==========================================================
-  // Hook: useVideoState
+  // Hook: useClockVideoState (FiftyOne 2.26+)
+  // The page's default timeline gets every frame the clock commits, playing
+  // or paused, for native video and dynamic groups alike. It reads -1 until
+  // the timeline is up, which every chart already treats as "no playhead".
+  // ==========================================================
+  function useClockVideoState() {
+    var name = fopb.useDefaultTimelineName();
+    var frameNumber = fopb.useFrameNumber();
+    var playhead = useJotaiAtomValue(fopb.getPlayheadStateAtom(name));
+    var config = useJotaiAtomValue(fopb.getTimelineConfigAtom(name));
+    var isDynamicGroup = useRecoilValue(fos.isDynamicGroup);
+    var openSampleId = useRecoilValue(fos.nullableModalSampleId);
+
+    var initialized = !!(config && config.__internal_IsTimelineInitialized);
+    __tdpLive.timelineName = name;
+    __tdpLive.timelineInitialized = initialized;
+    __tdpLive.openSampleId = openSampleId;
+    __tdpLive.ts = Date.now();
+    return {
+      playing: playhead === "playing",
+      frameNumber: initialized ? frameNumber : -1,
+      // The clock's frame count can exceed the frames that carry data (a
+      // 119-frame clip plays as 120), so charts span the larger of the two.
+      clockTotalFrames: initialized ? config.totalFrames || 0 : 0,
+      modalLooker: null,
+      isImaVid: false,
+      isDynamicGroup: isDynamicGroup,
+      isCarousel: false,
+      setDynamicGroupIndex: function () {},
+      setImaVidFrameNumber: function () {},
+      isNative: !isDynamicGroup,
+      syncStatus: "ok",
+      openSampleId: openSampleId,
+    };
+  }
+
+  // ==========================================================
+  // Hook: useLookerVideoState (before FiftyOne 2.26)
   // Reads video playback state per mode:
   //   ImaVid / pagination / carousel -> recoil atoms (unchanged)
   //   native video -> the supported @fiftyone/playback timeline
   // ==========================================================
-  function useVideoState() {
+  function useLookerVideoState() {
     var isImaVid = useRecoilValue(fos.shouldRenderImaVidLooker(true));
     var imaVidFrameNumber = useRecoilValue(
       fos.imaVidLookerState("currentFrameNumber"),
@@ -337,7 +496,31 @@
       isNative: isNative,
       syncStatus: isNative ? nativeStatus : "ok",
       openSampleId: openSampleId,
+      clockTotalFrames: 0,
     };
+  }
+
+  var useVideoState = HAS_CLOCK ? useClockVideoState : useLookerVideoState;
+
+  // ==========================================================
+  // tdpClockSeek — the 2.26+ seek path, for every mode.
+  // The timeline host moves the clock as its own ruler does: it pauses
+  // (`pauses` defaults to true), snaps to the frame, and clamps past the end.
+  // A drag sends scrubbing=true per new frame; the release settles.
+  // ==========================================================
+  var __tdpScrubFrame = null;
+
+  function tdpClockSeek(frame, scrubbing) {
+    var f = Math.max(1, Math.round(frame));
+    if (scrubbing) {
+      if (f === __tdpScrubFrame) return;
+      __tdpScrubFrame = f;
+      fopb.requestTimelineSeek({ frame: f, scrubbing: true });
+      return;
+    }
+    __tdpScrubFrame = null;
+    fopb.requestTimelineSeek({ frame: f });
+    window.__TDP_LAST_SEEK = { frame: f, status: "sent", code: "CLOCK" };
   }
 
   // ==========================================================
@@ -836,6 +1019,28 @@
       return !!pass;
     }
 
+    if (HAS_CLOCK) {
+      out.mode = "clock";
+      chk("globals.__fopb__.requestTimelineSeek", true);
+      chk("panel.rendered", !!__tdpLive.ts, {
+        lastRenderAgeMs: __tdpLive.ts ? Date.now() - __tdpLive.ts : null,
+      });
+      chk("modal.open", !!__tdpLive.openSampleId, {
+        openSampleId: __tdpLive.openSampleId,
+      });
+      chk("timeline.initialized", !!__tdpLive.timelineInitialized, {
+        timelineName: __tdpLive.timelineName,
+      });
+      out.verdict = __tdpLive.timelineInitialized ? "OK" : "TIMELINE_NOT_UP";
+      out.canSeek = !!__tdpLive.timelineInitialized;
+      out.lastSeek = window.__TDP_LAST_SEEK || null;
+      try {
+        console.table(out.checks);
+        console.log("[TDP] doctor verdict:", out.verdict, out);
+      } catch (e) {}
+      return out;
+    }
+
     if (!chk("globals.__fos__", !!fos) || !chk("globals.__fol__", !!fol)) {
       out.verdict = "GLOBALS_MISSING";
       try {
@@ -981,6 +1186,12 @@
     var useFrameNumber = props.useFrameNumber !== false;
     var fps = props.fps || 30;
 
+    // Hooks before any early return, so hook order never changes.
+    var svgRef = useRef(null);
+    var _hover = useState(null);
+    var hover = _hover[0];
+    var setHover = _hover[1];
+
     var plotWidth = width - MARGIN.left - MARGIN.right;
     var plotHeight = CHART_HEIGHT - MARGIN.top - MARGIN.bottom;
 
@@ -1030,34 +1241,20 @@
       return Math.max(1, Math.min(totalFrames, frame));
     };
 
-    // --- Mouse handlers for click + drag seeking ---
-    var svgRef = useRef(null);
+    // --- Click + drag seeking ---
+    var handleMouseDown = function (e) {
+      beginSeekDrag(e, svgRef.current, frameFromMouseX, onFrameSeek);
+    };
 
-    var handleMouseDown = useCallback(
-      function (e) {
-        if (!svgRef.current) return;
-        e.preventDefault();
-
-        var frame = frameFromMouseX(e.clientX, svgRef.current);
-        onFrameSeek(frame);
-
-        var svg = svgRef.current;
-
-        var handleMouseMove = function (ev) {
-          var f = frameFromMouseX(ev.clientX, svg);
-          onFrameSeek(f);
-        };
-
-        var handleMouseUp = function () {
-          document.removeEventListener("mousemove", handleMouseMove);
-          document.removeEventListener("mouseup", handleMouseUp);
-        };
-
-        document.addEventListener("mousemove", handleMouseMove);
-        document.addEventListener("mouseup", handleMouseUp);
-      },
-      [onFrameSeek, totalFrames, width],
-    );
+    // --- Hover: snap to the nearest frame that has data ---
+    var handleHover = function (e) {
+      if (!svgRef.current || frames.length === 0) return;
+      var idx = nearestIndex(frames, frameFromMouseX(e.clientX, svgRef.current));
+      setHover({ idx: idx, x: e.clientX, y: e.clientY });
+    };
+    var handleHoverEnd = function () {
+      setHover(null);
+    };
 
     // --- Build SVG children ---
     var children = [];
@@ -1109,14 +1306,8 @@
     }
 
     // X axis tick labels
-    var xTickStep = Math.max(1, Math.floor(totalFrames / 8));
-    var xTicks = [];
-    for (var f = 1; f <= totalFrames; f += xTickStep) {
-      xTicks.push(f);
-    }
-    if (xTicks[xTicks.length - 1] !== totalFrames) {
-      xTicks.push(totalFrames);
-    }
+    var xt = buildXTicks(totalFrames, 8);
+    var xTicks = xt.ticks;
     for (var xi = 0; xi < xTicks.length; xi++) {
       var xv = xTicks[xi];
       children.push(
@@ -1131,7 +1322,7 @@
             textAnchor: "middle",
             fontFamily: "monospace",
           },
-          useFrameNumber ? xv : formatTimestampTick(xv, fps),
+          formatTick(xv, fps, xt.step, useFrameNumber),
         ),
       );
       // Small tick mark
@@ -1323,7 +1514,57 @@
       ),
     );
 
-    // Transparent overlay for click/drag — on top of everything
+    // Hover guide + dot on the hovered data point (under the overlay)
+    var tooltip = null;
+    if (hover && hover.idx >= 0 && hover.idx < frames.length) {
+      var hFrame = frames[hover.idx];
+      var hValue = counts[hover.idx];
+      var hx = xScale(hFrame);
+      children.push(
+        h("line", {
+          key: "hline",
+          x1: hx,
+          y1: MARGIN.top,
+          x2: hx,
+          y2: MARGIN.top + plotHeight,
+          stroke: "#C1BFBD",
+          strokeWidth: 1,
+          strokeDasharray: "3,3",
+          opacity: 0.6,
+        }),
+      );
+      if (typeof hValue === "number") {
+        children.push(
+          h("circle", {
+            key: "hdot",
+            cx: hx,
+            cy: yScale(hValue),
+            r: 4,
+            fill: "#FF6D04",
+            stroke: "#FFF9F5",
+            strokeWidth: 1.5,
+          }),
+        );
+      }
+      tooltip = hoverTooltip(hover.x, hover.y, [
+        h(
+          "div",
+          {
+            key: "f",
+            style: { color: "#86B5F6", fontSize: "12px", marginBottom: "4px" },
+          },
+          formatHoverFrame(hFrame, fps, useFrameNumber),
+        ),
+        h(
+          "div",
+          { key: "v", style: { color: "#EAEAEA", fontSize: "12px" } },
+          h("span", { style: { color: "#8F8D8B" } }, yAxisTitle + ": "),
+          formatTooltipValue(hValue),
+        ),
+      ]);
+    }
+
+    // Transparent overlay for click/drag + hover — on top of everything
     children.push(
       h("rect", {
         key: "overlay",
@@ -1334,18 +1575,25 @@
         fill: "transparent",
         cursor: "crosshair",
         onMouseDown: handleMouseDown,
+        onMouseMove: handleHover,
+        onMouseLeave: handleHoverEnd,
       }),
     );
 
     return h(
-      "svg",
-      {
-        ref: svgRef,
-        width: width,
-        height: CHART_HEIGHT,
-        style: { display: "block", userSelect: "none" },
-      },
-      children,
+      "div",
+      { style: { position: "relative" } },
+      h(
+        "svg",
+        {
+          ref: svgRef,
+          width: width,
+          height: CHART_HEIGHT,
+          style: { display: "block", userSelect: "none" },
+        },
+        children,
+      ),
+      tooltip,
     );
   }
 
@@ -1493,26 +1741,11 @@
       return Math.max(1, Math.min(totalFrames, frame));
     };
 
-    // Mouse handlers for click + drag seeking
-    var handleMouseDown = useCallback(
-      function (e) {
-        if (!svgRef.current) return;
-        e.preventDefault();
-        var frame = frameFromMouseX(e.clientX, svgRef.current);
-        onFrameSeek(frame);
-        var svg = svgRef.current;
-        var onMove = function (ev) {
-          onFrameSeek(frameFromMouseX(ev.clientX, svg));
-        };
-        var onUp = function () {
-          document.removeEventListener("mousemove", onMove);
-          document.removeEventListener("mouseup", onUp);
-        };
-        document.addEventListener("mousemove", onMove);
-        document.addEventListener("mouseup", onUp);
-      },
-      [onFrameSeek, totalFrames, width],
-    );
+    // Click + drag seeking (a plain handler: a hook here would run after the
+    // early returns above and change the hook order)
+    var handleMouseDown = function (e) {
+      beginSeekDrag(e, svgRef.current, frameFromMouseX, onFrameSeek);
+    };
 
     // Hover handler
     var handleHover = function (e) {
@@ -1667,11 +1900,9 @@
     }
 
     // X axis ticks
-    var xTickStep = Math.max(1, Math.floor(totalFrames / 6));
+    var ltTicks = buildXTicks(totalFrames, 6);
     var xAxisY = LT_MARGIN.top + heatmapHeight + expanderHeight;
-    var xTicks = [];
-    for (var xt = 1; xt <= totalFrames; xt += xTickStep) xTicks.push(xt);
-    if (xTicks[xTicks.length - 1] !== totalFrames) xTicks.push(totalFrames);
+    var xTicks = ltTicks.ticks;
     for (var xi = 0; xi < xTicks.length; xi++) {
       children.push(
         h(
@@ -1685,7 +1916,7 @@
             textAnchor: "middle",
             fontFamily: "monospace",
           },
-          useFrameNumber ? xTicks[xi] : formatTimestampTick(xTicks[xi], fps),
+          formatTick(xTicks[xi], fps, ltTicks.step, useFrameNumber),
         ),
       );
     }
@@ -1996,6 +2227,12 @@
     var useFrameNumber = props.useFrameNumber !== false;
     var fps = props.fps || 30;
     var color = props.color || EVT_COLOR;
+    var values = props.values || [];
+
+    var svgRef = useRef(null);
+    var _hover = useState(null);
+    var hover = _hover[0];
+    var setHover = _hover[1];
 
     var plotWidth = width - EVT_MARGIN.left - EVT_MARGIN.right;
     if (plotWidth <= 0) return null;
@@ -2018,27 +2255,21 @@
       return Math.max(1, Math.min(maxFrame, frame));
     };
 
-    var svgRef = useRef(null);
+    var handleMouseDown = function (e) {
+      beginSeekDrag(e, svgRef.current, frameFromMouseX, onFrameSeek);
+    };
 
-    var handleMouseDown = useCallback(
-      function (e) {
-        if (!svgRef.current) return;
-        e.preventDefault();
-        var frame = frameFromMouseX(e.clientX, svgRef.current);
-        onFrameSeek(frame);
-        var svg = svgRef.current;
-        var move = function (ev) {
-          onFrameSeek(frameFromMouseX(ev.clientX, svg));
-        };
-        var up = function () {
-          document.removeEventListener("mousemove", move);
-          document.removeEventListener("mouseup", up);
-        };
-        document.addEventListener("mousemove", move);
-        document.addEventListener("mouseup", up);
-      },
-      [onFrameSeek, maxFrame, width],
-    );
+    var handleHover = function (e) {
+      if (!svgRef.current) return;
+      var frame = frameFromMouseX(e.clientX, svgRef.current);
+      var idx = frames && frames.length ? nearestIndex(frames, frame) : -1;
+      setHover({
+        frame: idx >= 0 ? frames[idx] : frame,
+        value: idx >= 0 ? values[idx] : null,
+        x: e.clientX,
+        y: e.clientY,
+      });
+    };
 
     var children = [];
 
@@ -2087,10 +2318,8 @@
     }
 
     // X axis tick labels
-    var xTickStep = Math.max(1, Math.floor(maxFrame / 8));
-    var xTicks = [];
-    for (var f = 1; f <= maxFrame; f += xTickStep) xTicks.push(f);
-    if (xTicks[xTicks.length - 1] !== maxFrame) xTicks.push(maxFrame);
+    var evTicks = buildXTicks(maxFrame, 8);
+    var xTicks = evTicks.ticks;
     for (var xi = 0; xi < xTicks.length; xi++) {
       var xv = xTicks[xi];
       children.push(
@@ -2105,7 +2334,7 @@
             textAnchor: "middle",
             fontFamily: "monospace",
           },
-          useFrameNumber ? xv : formatTimestampTick(xv, fps),
+          formatTick(xv, fps, evTicks.step, useFrameNumber),
         ),
       );
     }
@@ -2137,18 +2366,47 @@
         fill: "transparent",
         style: { cursor: "pointer" },
         onMouseDown: handleMouseDown,
+        onMouseMove: handleHover,
+        onMouseLeave: function () {
+          setHover(null);
+        },
       }),
     );
 
+    var tooltip = null;
+    if (hover) {
+      var hv = hover.value;
+      tooltip = hoverTooltip(hover.x, hover.y, [
+        h(
+          "div",
+          {
+            key: "f",
+            style: { color: "#86B5F6", fontSize: "12px", marginBottom: "4px" },
+          },
+          formatHoverFrame(hover.frame, fps, useFrameNumber),
+        ),
+        h(
+          "div",
+          { key: "v", style: { color: "#EAEAEA", fontSize: "12px" } },
+          hv === 1 ? "True" : hv === 0 ? "False" : "— (no value)",
+        ),
+      ]);
+    }
+
     return h(
-      "svg",
-      {
-        ref: svgRef,
-        width: width,
-        height: EVT_TOTAL_HEIGHT,
-        style: { display: "block" },
-      },
-      children,
+      "div",
+      { style: { position: "relative" } },
+      h(
+        "svg",
+        {
+          ref: svgRef,
+          width: width,
+          height: EVT_TOTAL_HEIGHT,
+          style: { display: "block", userSelect: "none" },
+        },
+        children,
+      ),
+      tooltip,
     );
   }
 
@@ -2172,6 +2430,7 @@
     var _hover = useState(null);
     var hover = _hover[0];
     var setHover = _hover[1];
+    var svgRef = useRef(null);
 
     var plotWidth = width - CAP_MARGIN.left - CAP_MARGIN.right;
     if (plotWidth <= 0) return null;
@@ -2194,27 +2453,9 @@
       return Math.max(1, Math.min(maxFrame, frame));
     };
 
-    var svgRef = useRef(null);
-
-    var handleMouseDown = useCallback(
-      function (e) {
-        if (!svgRef.current) return;
-        e.preventDefault();
-        var frame = frameFromMouseX(e.clientX, svgRef.current);
-        onFrameSeek(frame);
-        var svg = svgRef.current;
-        var move = function (ev) {
-          onFrameSeek(frameFromMouseX(ev.clientX, svg));
-        };
-        var up = function () {
-          document.removeEventListener("mousemove", move);
-          document.removeEventListener("mouseup", up);
-        };
-        document.addEventListener("mousemove", move);
-        document.addEventListener("mouseup", up);
-      },
-      [onFrameSeek, maxFrame, width],
-    );
+    var handleMouseDown = function (e) {
+      beginSeekDrag(e, svgRef.current, frameFromMouseX, onFrameSeek);
+    };
 
     // Resolve the caption at the current frame by linear scan.
     var currentText = "";
@@ -2283,10 +2524,8 @@
 
     // X axis tick labels (under ribbon)
     var capTicksY = CAP_MARGIN.top + CAP_RIBBON_HEIGHT + 14;
-    var xTickStep = Math.max(1, Math.floor(maxFrame / 8));
-    var xTicks = [];
-    for (var f = 1; f <= maxFrame; f += xTickStep) xTicks.push(f);
-    if (xTicks[xTicks.length - 1] !== maxFrame) xTicks.push(maxFrame);
+    var capTicks = buildXTicks(maxFrame, 8);
+    var xTicks = capTicks.ticks;
     for (var xi = 0; xi < xTicks.length; xi++) {
       var xv = xTicks[xi];
       children.push(
@@ -2301,7 +2540,7 @@
             textAnchor: "middle",
             fontFamily: "monospace",
           },
-          useFrameNumber ? xv : formatTimestampTick(xv, fps),
+          formatTick(xv, fps, capTicks.step, useFrameNumber),
         ),
       );
     }
@@ -2535,6 +2774,7 @@
     } else if (chartType === "event" && data && data.segments) {
       body = h(EventChart, {
         frames: data.frames,
+        values: data.values,
         segments: data.segments,
         currentFrame: currentFrame,
         totalFrames: totalFrames,
@@ -3227,8 +3467,16 @@
     }
     var displayFps = appFrameRate || pyFps;
 
+    // `scrubbing`: true while a click/drag is down, false on its release.
     var handleFrameSeek = useCallback(
-      function (frame) {
+      function (frame, scrubbing) {
+        if (HAS_CLOCK) {
+          // 2.26+: one path for native video and dynamic groups
+          tdpClockSeek(frame, scrubbing);
+          return;
+        }
+        // The looker paths below seek on every move; the release adds nothing.
+        if (scrubbing === false) return;
         if (isDynamicGroup && isImaVid) {
           // Video mode: dispatch timeline event (handles canvas, jotai atoms, and resume point)
           seekImaVidToFrame(frame);
@@ -3259,13 +3507,19 @@
     );
 
     // --- Derive display info from first loaded chart ---
+    // On 2.26+ the clock can count one frame more than the data (a 119-frame
+    // clip plays as 120); span the larger so the playhead never drops off.
+    var clockTotalFrames = videoState.clockTotalFrames || 0;
     var firstData = null;
-    var statusTotalFrames = 0;
+    var statusTotalFrames = clockTotalFrames;
     for (var di = 0; di < charts.length; di++) {
       var dd = dataStoreRef.current[chartKey(charts[di].field, charts[di].type)];
       if (dd) {
         firstData = dd;
-        statusTotalFrames = dd.total_frames || dd.frames.length;
+        statusTotalFrames = Math.max(
+          dd.total_frames || dd.frames.length,
+          clockTotalFrames,
+        );
         break;
       }
     }
@@ -3490,7 +3744,10 @@
               var fieldData = dataStoreRef.current[cKey];
               var status = chartStatus[cKey] || { loading: true, error: null };
               var chartTotalFrames = fieldData
-                ? (fieldData.total_frames || fieldData.frames.length)
+                ? Math.max(
+                    fieldData.total_frames || fieldData.frames.length,
+                    clockTotalFrames,
+                  )
                 : statusTotalFrames;
 
               // Find label for this field

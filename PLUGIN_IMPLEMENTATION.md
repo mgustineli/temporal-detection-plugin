@@ -122,9 +122,75 @@ DetectionCountPlotPanel (main component)
 
 ## Bidirectional Sync — How It Works
 
-The `useVideoState` hook detects which mode is active and reads frame state accordingly. The `handleFrameSeek` callback dispatches to the correct seek mechanism.
+There are two sync paths, chosen once when the plugin loads (`HAS_CLOCK`), so the
+panel's hook order never changes:
 
-### Mode Detection
+- **FiftyOne Enterprise 2.26+ — the clock path** (next section). The App draws the
+  sample page without lookers, so every looker-based technique below stops working there.
+- **Earlier versions — the looker path** (the rest of this chapter), unchanged.
+
+### FiftyOne 2.26+ — the clock path
+
+**What changed in the App.** From 2.26 the sample page has no lookers. `fos.modalLooker`
+is kept only as a deprecated alias that **always returns `null`**, and
+`shouldRenderImaVidLooker` always returns `false`; carousel mode is retired and a
+dynamic group pages or plays on the same clock as a video. A shared scene clock plays
+the sample, and the footer's timeline host carries out seek requests from anywhere on
+the page. On 2.26+ the looker path would only ever report `LOOKER_NULL` ("No video
+player is registered for this sample yet").
+
+**Detection.** All of these must exist on `window.__fopb__` (`@fiftyone/scene` +
+`@fiftyone/timeline`): `requestTimelineSeek`, `useFrameNumber`,
+`useDefaultTimelineName`, `getPlayheadStateAtom`, `getTimelineConfigAtom`.
+
+**Video → Chart** — `useClockVideoState()`:
+
+```js
+var name = fopb.useDefaultTimelineName();          // the open sample's timeline
+var frameNumber = fopb.useFrameNumber();           // -1 until the timeline is up
+var playhead = useJotaiAtomValue(fopb.getPlayheadStateAtom(name));   // "playing" | "paused"
+var config = useJotaiAtomValue(fopb.getTimelineConfigAtom(name));    // totalFrames, initialized
+```
+
+The footer mounts `ClockDefaultTimeline`, which publishes every frame the clock commits
+(playing or paused) to the default timeline, and the page publishes that timeline's name
+for "operators and panels outside the page". This is the same feed a Python panel's
+`FrameLoaderView` reads. The playhead state comes from the same timeline.
+
+**Chart → Video** — `tdpClockSeek()`:
+
+```js
+fopb.requestTimelineSeek({ frame: f, scrubbing: true });  // each new frame while dragging
+fopb.requestTimelineSeek({ frame: f });                   // on release: settle
+```
+
+The request goes over the App's event bus to the footer's timeline host, which moves
+the clock exactly as its own ruler does: it pauses (`pauses` defaults to `true`), snaps
+to the frame and clamps past the end. Frames are 1-based, matching `frame_number`. The
+App's Plot tile and built-in `seek_to_frame` operator use the same request. No frame
+rate math happens in the plugin.
+
+**Frame count.** The clock can count one frame more than the frames that carry data (a
+clip with 119 frames of labels plays as 120 on the timeline), so every chart spans
+`max(data frames, timeline totalFrames)`. Otherwise the playhead would disappear on the
+last frame.
+
+**Modes.** The same path serves native video and dynamic groups (timeline or
+pagination): both footers mount the timeline host and `ClockDefaultTimeline`. Annotate
+mode uses the same footer, so sync works there too, unlike the looker path. Verified on
+FiftyOne Enterprise 2.27.1 with native video in Inspect and Annotate; dynamic groups are
+not yet tested on 2.26+.
+
+**What it relies on.** `requestTimelineSeek` and `useFrameNumber` are the documented
+ways for code outside the timeline to seek and to follow the frame. `getPlayheadStateAtom`,
+`getTimelineConfigAtom` and the config's `__internal_IsTimelineInitialized` flag are
+exported but undocumented; if they change, the play/pause indicator and the frame count
+are what break, not seeking.
+
+**Diagnosis.** `window.__tdpSeekDoctor()` reports `mode: "clock"`, the timeline name and
+whether it is initialized; `window.__TDP_LAST_SEEK` holds the last settled seek.
+
+### Mode Detection (looker path)
 
 ```js
 var isImaVid = useRecoilValue(fos.shouldRenderImaVidLooker(true));
@@ -333,6 +399,10 @@ if (targetSampleId) {
 
 ### Supported vs unsupported surface
 
+On **2.26+** both directions use the supported surface: `requestTimelineSeek` to seek and
+`useFrameNumber` to read (see "the clock path" above). The table below is the
+**looker path** (earlier versions).
+
 | Direction | Status | What we use |
 |---|---|---|
 | Read current frame / play state | public method on an internal object | `looker.subscribeToState()` (`abstract.ts:253`) on a validated looker. A supported alternative exists — `__fopb__.useFrameNumber()`, per `SchemaIO/FrameLoaderView.tsx:86-99` — deliberately not used; see the note above. |
@@ -350,6 +420,7 @@ internal, guarded with `typeof` checks and a visible failure notice.
 
 | Internal | Used for | If it breaks |
 |---|---|---|
+| `getPlayheadStateAtom`, `getTimelineConfigAtom` (2.26+, exported, undocumented) | play/pause indicator, timeline frame count | the status bar and the last-frame span are wrong; reading and seeking still work |
 | `looker.updater` (`protected`) | the seek | `MISSING_UPDATER` notice; seeking disabled |
 | `looker.lookerElement` (`protected`) | liveness + `<video>` walk | falls back to `config.sampleId` comparison |
 | `fos.modalLooker` | read + seek target | every use validated first; refusal is visible, never silent |
@@ -436,8 +507,14 @@ The chart is pure SVG (no charting library). Key elements:
 - **Area fill**: `<path>` with low-opacity fill under the line
 - **Gridlines**: dashed horizontal lines with Y-axis labels
 - **Frame indicator**: blue vertical `<line>` + `<circle>` dot + value label
-- **Click overlay**: transparent `<rect>` on top capturing `mouseDown`
-- **Drag support**: `mouseDown` registers `mousemove`/`mouseup` on `document` for continuous seeking
+- **Click overlay**: transparent `<rect>` on top capturing `mouseDown` and hover
+- **Drag support**: `beginSeekDrag()` (shared by every chart) registers `mousemove`/`mouseup` on `document`; each position seeks with `scrubbing = true`, and the release seeks once more with `scrubbing = false` so the timeline settles (the looker path ignores the release)
+- **Hover**: a dashed guide and a dot snapped to the nearest frame with data (`nearestIndex()`), plus a tooltip portaled to `<body>` with the frame (`0:01.65 · frame 50`, hundredths like the App's timeline) and the value at up to 5 significant digits. Event charts show True/False.
+- **Hooks**: every chart calls its hooks before any early return, so a chart that renders `null` at zero width never changes its hook order
+
+Timestamps show hundredths (matching the App's timeline readout); x-axis ticks show tenths
+when they are under a second apart, and whole seconds otherwise (`buildXTicks()`,
+`formatTick()`).
 
 ## Deployment
 
@@ -468,5 +545,6 @@ rm -f plugin.zip && zip -r plugin.zip __init__.py fiftyone.yml index.umd.js pack
 
 ## Version Requirements
 
-- FiftyOne Enterprise >= v2.16.2 (OSS >= v1.13.2) for timeline sync
+- FiftyOne Enterprise >= v2.26: the clock path (tested on v2.27.1)
+- FiftyOne Enterprise >= v2.16.2 (OSS >= v1.13.2) for timeline sync on the looker path
 - PR [#7044](https://github.com/voxel51/fiftyone/pull/7044) fixed a jotai store mismatch that prevented timeline subscribers from receiving frame updates
