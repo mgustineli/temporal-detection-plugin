@@ -4,6 +4,13 @@
 
 ## Completed
 
+### Missing operators no longer crash the panel (v1.1.1)
+
+- [x] Right after a plugin upload the JS is served before the Python operators register; `execute()` on a missing operator made the executor hook throw on the next render ("failed to render")
+- [x] Never execute while an executor's `loadResult` isn't `SUCCESS`; re-fetch the operator list with `__foo__.useRefreshOperators()` (2, 4, 8, 15, 30 s) and load once they appear
+- [x] If they never appear: plain message + Retry (or "Reload the page" where the refresh hook doesn't exist)
+- [x] Harness (React test renderer, stubbed App globals): 1.1.0 crashes, 1.1.1 waits then loads, or shows the message after 5 refetches
+
 ### FiftyOne 2.26+ support (v1.1.0)
 
 - [x] Diagnose: the redesigned App draws without lookers; `fos.modalLooker` always returns `null`, so sync failed with "No video player is registered"
