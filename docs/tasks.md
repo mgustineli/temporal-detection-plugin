@@ -4,6 +4,17 @@
 
 ## Completed
 
+### FiftyOne 2.26+ support (v1.1.0)
+
+- [x] Diagnose: the redesigned App draws without lookers; `fos.modalLooker` always returns `null`, so sync failed with "No video player is registered"
+- [x] Clock path: read the frame with `__fopb__.useFrameNumber()` and seek with `__fopb__.requestTimelineSeek({ frame })` (the App Plot tile's mechanism); looker path kept for earlier versions
+- [x] Click pauses on the frame; drag scrubs and settles on release
+- [x] Charts span the timeline's frame count so the playhead stays visible on the last frame
+- [x] Hover tooltip (frame + exact value) on line charts; True/False on event charts
+- [x] Timestamps in hundredths to match the App's timeline; no duplicate axis tick labels on short clips
+- [x] All chart hooks run before early returns
+- [x] Verified on FiftyOne Enterprise 2.27.1 (native video, Inspect + Annotate)
+
 ### Design
 
 - [x] Refactor plugin colors and typography to use VOODO design system
@@ -148,6 +159,12 @@
 - [ ] Rename local folder from `video-detection-chart-plugin` to `temporal-detection-plugin` (run `mv ~/github/video-detection-chart-plugin ~/github/temporal-detection-plugin`)
 - [ ] Send Python-only panel example to Porsche with interactivity trade-off explanation
 - [ ] Split Python panel into its own repo — it's a reference example, not part of the production JS plugin
+
+### Follow-ups from the 2.26+ work
+
+- [ ] Test dynamic groups (timeline and pagination) on 2.26+ — same clock path, untested
+- [ ] Render missing per-frame values as gaps instead of 0 (the operator maps `None` → 0, so a missing frame reads as a real drop)
+- [ ] Move the JS into `src/` modules with a Vite build (App packages external, mapped to `window.__fos__` etc.), committing `dist/index.umd.js` so `fiftyone plugins download` still works; Python stays at the root
 
 ### Future Enhancements
 

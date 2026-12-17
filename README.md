@@ -37,8 +37,8 @@ Opens in the modal view alongside the video player. Features:
 - **Event chart** — horizontal track shaded where a `BooleanField` is True (e.g. `Turning`, `is_key_frame`)
 - **Caption ribbon** — colored segment per unique caption span with a text strip showing the current caption and a hover tooltip for the full segment text
 - **Blue frame indicator** (vertical line + dot + value label) tracking the current frame
-- **Click/drag to seek** — click anywhere on the chart or drag to scrub through frames
-- **Hover tooltip** — shows per-label counts at the hovered frame (portal-rendered, overlays other charts)
+- **Click/drag to seek** — click anywhere on the chart to jump there (the video pauses), or drag to scrub through frames
+- **Hover tooltips** — line charts show the hovered frame and its exact value (snapped to the nearest frame with data); event charts show True/False; label timelines show per-label counts; caption ribbons show the full caption
 - **Status bar** showing frame number, FPS, and play/pause state
 
 ## Usage
@@ -53,17 +53,22 @@ Opens in the modal view alongside the video player. Features:
 6. Play the video — the blue line tracks the current frame
 7. Click or drag on the chart to seek the video to any frame
 
-> **Explore mode only.** Playback sync requires the modal's **Explore** tab. In
-> **Annotate** mode FiftyOne renders a different video surface that exposes no player
-> the panel can drive, so the panel hides the playhead and shows a notice rather than
-> silently doing nothing. The modal remembers its last mode *per dataset*, so a
-> deployment can open straight into Annotate.
+> **FiftyOne Enterprise 2.26+ / the redesigned App.** The sample page plays on a
+> shared clock with a timeline in its footer. The panel follows that timeline and
+> asks it to seek (`requestTimelineSeek`), the same way the App's own Plot tile
+> does, so sync works in both the **Inspect** and **Annotate** tabs. Tested on
+> native video; dynamic groups run on the same clock and path but haven't been
+> tested on 2.26+ yet.
 >
-> Seeking native video relies on an internal FiftyOne API — there is no public one
-> (see `PLUGIN_IMPLEMENTATION.md` → "Supported vs unsupported surface"). If an upgrade
-> changes it, the panel reports the reason instead of failing quietly. For diagnosis,
-> run `window.__tdpSeekDoctor()` in the browser console to see which precondition
-> fails, or set `window.__TDP_DEBUG = true` for verbose sync tracing.
+> **Earlier versions** use the video player ("looker") directly, which only exists
+> in **Explore** mode; in Annotate the panel hides the playhead and shows a notice.
+> Seeking there relies on an internal FiftyOne API (see `PLUGIN_IMPLEMENTATION.md` →
+> "Supported vs unsupported surface"), and the panel reports the reason if an upgrade
+> breaks it instead of failing quietly.
+>
+> For diagnosis, run `window.__tdpSeekDoctor()` in the browser console: it reports
+> which sync path is active (`mode: "clock"` on 2.26+) and which precondition fails,
+> if any. Set `window.__TDP_DEBUG = true` for verbose tracing on the looker path.
 
 ### Dynamically grouped image datasets
 
@@ -82,10 +87,20 @@ The plugin is a hybrid Python + JS implementation:
 
 ### Sync by mode
 
+The sync path is chosen once, when the plugin loads.
+
+**FiftyOne Enterprise 2.26+** (the App draws without lookers; one path for every mode):
+
 | Mode | Image/Video → Chart | Chart → Image/Video |
 |------|---------------------|---------------------|
-| **Native video** | `modalLooker.subscribeToState("frameNumber")` | `modalLooker.getVideo().currentTime` + `updater()` + `pause()` |
-| **ImaVid (video mode)** | `fos.imaVidLookerState("currentFrameNumber")` | `drawFrameNoAnimation()` on `ImaVidElement` |
+| **Native video, dynamic groups (timeline or pagination)** | `__fopb__.useFrameNumber()` + the timeline's playhead state | `__fopb__.requestTimelineSeek({ frame })` — scrubs while dragging, settles and pauses on release |
+
+**Earlier versions** (looker-based):
+
+| Mode | Image/Video → Chart | Chart → Image/Video |
+|------|---------------------|---------------------|
+| **Native video** | `modalLooker.subscribeToState("frameNumber")` | `looker.updater({ frameNumber })` + `pause()` |
+| **ImaVid (video mode)** | `fos.imaVidLookerState("currentFrameNumber")` | `set-frame-number-timeline-{id}` event |
 | **Pagination** | `fos.dynamicGroupCurrentElementIndex` | `setDynamicGroupIndex(frame - 1)` |
 | **Carousel** | Watch `modalSampleId` → resolve via sample ID mapping | Map frame → sample ID → `setModalSample()` via `fos.modalSelector` |
 
@@ -93,5 +108,6 @@ For a detailed technical walkthrough, see [PLUGIN_IMPLEMENTATION.md](PLUGIN_IMPL
 
 ## Requirements
 
-- FiftyOne >= 0.21.0
+- FiftyOne >= 0.21.0. Tested on FiftyOne Enterprise 2.27.1 with native video
+  (clock path); earlier versions use the looker path.
 - Video dataset with frame-level data, or a dynamically grouped image dataset with plottable fields
