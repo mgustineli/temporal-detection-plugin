@@ -70,6 +70,14 @@ Opens in the modal view alongside the video player. Features:
 > which sync path is active (`mode: "clock"` on 2.26+) and which precondition fails,
 > if any. Set `window.__TDP_DEBUG = true` for verbose tracing on the looker path.
 
+> **Right after installing or updating the plugin** on a FiftyOne Enterprise
+> deployment, the panel may show "Waiting for the plugin's operators on the
+> server…" for up to a minute: the App serves the plugin's JS at once, and its
+> Python operators register a little later. The panel re-fetches the operator list
+> and loads by itself. If they never appear, it says so and offers Retry; then
+> check in **Settings → Plugins** that the plugin and its operators are enabled for
+> your role.
+
 ### Dynamically grouped image datasets
 
 1. Create a dynamic group view (e.g., `dataset.group_by("scene_token", order_by="timestamp")`)

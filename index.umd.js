@@ -53,6 +53,22 @@
     typeof fopb.getTimelineConfigAtom === "function"
   );
 
+  // Re-fetching the App's operator list without a page reload (decided once
+  // at load, like HAS_CLOCK, so hook order never changes).
+  var USE_REFRESH_OPERATORS = !!(
+    foo && typeof foo.useRefreshOperators === "function"
+  );
+  // Waits before each re-fetch while the plugin's operators are missing
+  // (about a minute in all); then the panel says so and offers Retry.
+  var TDP_OPERATOR_RETRY_DELAYS_MS = [2000, 4000, 8000, 15000, 30000];
+
+  // An executor is usable unless its operator didn't resolve. Versions
+  // without `loadResult` count as usable (the behavior before 1.1.1).
+  function tdpExecutorReady(executor) {
+    if (!executor) return false;
+    return executor.loadResult === undefined || executor.loadResult === "SUCCESS";
+  }
+
   // jotai is NOT externalized to plugins — never bundle it. fos.jotaiStore is
   // the app's module-global default store, so a plugin reading through it sees
   // the same values the app does. Used here only to read `fos.modalMode`.
@@ -3047,11 +3063,77 @@
       );
     }
 
+    // --- Python operators available? ---
+    // An executor whose operator isn't in the App's operator list reports
+    // loadResult "NOT_FOUND", and calling execute() on it makes the hook
+    // throw on the next render, which takes the whole panel down. That
+    // happens for a minute or so right after the plugin is installed or
+    // updated: the JS is served at once, the Python operators register a
+    // little later. So never execute until both are found, and meanwhile
+    // re-fetch the operator list (no page reload needed).
+    var operatorsReady =
+      tdpExecutorReady(fieldsExecutor) && tdpExecutorReady(dataExecutor);
+
+    var refreshOperators = USE_REFRESH_OPERATORS
+      ? foo.useRefreshOperators()
+      : null;
+    var datasetName = null;
+    try {
+      datasetName = fos.datasetName ? useRecoilValue(fos.datasetName) : null;
+    } catch (e) {}
+    var datasetHeadName = null;
+    try {
+      datasetHeadName = fos.datasetHeadName
+        ? useRecoilValue(fos.datasetHeadName)
+        : null;
+    } catch (e) {}
+
+    var _opAttempts = useState(0);
+    var opAttempts = _opAttempts[0];
+    var setOpAttempts = _opAttempts[1];
+    var opRetrying =
+      !operatorsReady &&
+      !!refreshOperators &&
+      !!datasetName &&
+      opAttempts < TDP_OPERATOR_RETRY_DELAYS_MS.length;
+
+    useEffect(
+      function () {
+        if (!opRetrying) return;
+        var cancelled = false;
+        var timer = setTimeout(function () {
+          Promise.resolve()
+            .then(function () {
+              return refreshOperators(datasetName, datasetHeadName || undefined);
+            })
+            .catch(function () {})
+            .then(function () {
+              // re-render: the executors re-resolve their operators
+              if (!cancelled) setOpAttempts(function (n) { return n + 1; });
+            });
+        }, TDP_OPERATOR_RETRY_DELAYS_MS[opAttempts]);
+        return function () {
+          cancelled = true;
+          clearTimeout(timer);
+        };
+      },
+      [opRetrying, opAttempts, datasetName, datasetHeadName],
+    );
+
+    useEffect(
+      function () {
+        if (operatorsReady && opAttempts > 0) {
+          console.log(LOG_PREFIX, "Operators available after", opAttempts, "refresh(es)");
+        }
+      },
+      [operatorsReady],
+    );
+
     // --- Process queue: load fields one at a time ---
     var processQueue = function () {
       if (loadingFieldRef.current) return;
       if (loadQueueRef.current.length === 0) return;
-      if (!dataExecutor || !modalSampleId) return;
+      if (!dataExecutor || !modalSampleId || !operatorsReady) return;
 
       var entry = loadQueueRef.current.shift();
       var key = chartKey(entry.field, entry.type);
@@ -3076,10 +3158,10 @@
     // --- Dynamic group guard ---
     var groupDataLoadedRef = useRef(false);
 
-    // --- Load fields when sample changes ---
+    // --- Load fields when sample changes (once the operators are there) ---
     useEffect(
       function () {
-        if (!modalSampleId || !fieldsExecutor) return;
+        if (!modalSampleId || !fieldsExecutor || !operatorsReady) return;
 
         // Dynamic group: only load once; subsequent sample changes are
         // from chart-click navigation within the same group.
@@ -3101,7 +3183,7 @@
         console.log(LOG_PREFIX, "Discovering fields for sample", modalSampleId);
         fieldsExecutor.execute({ sample_id: modalSampleId });
       },
-      [modalSampleId],
+      [modalSampleId, operatorsReady],
     );
 
     // --- Watch fields result → initialize charts → queue data loads ---
@@ -3536,6 +3618,63 @@
       syncNoticeText = "Waiting for the video player…";
     } else if (isNative && syncStatus === "no-looker") {
       syncNoticeText = TDP_HINTS.LOOKER_NULL;
+    }
+
+    // --- Render: plugin operators not (yet) available on the server ---
+    if (!operatorsReady && fieldsExecutor && dataExecutor) {
+      return h(
+        Box,
+        {
+          ref: containerRef,
+          sx: {
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            height: CHART_HEIGHT,
+            bgcolor: "#18191A",
+            borderRadius: 1.5,
+            gap: 2,
+            px: 4,
+            textAlign: "center",
+          },
+        },
+        opRetrying
+          ? h(CircularProgress, { size: 36, sx: { color: "#FF6D04" } })
+          : null,
+        h(
+          Typography,
+          { variant: "body2", sx: { color: "#C1BFBD", maxWidth: 520 } },
+          opRetrying
+            ? "Waiting for the plugin's operators on the server…"
+            : "The plugin's operators aren't available to you on this deployment yet.",
+        ),
+        h(
+          Typography,
+          { variant: "body2", sx: { color: "#8F8D8B", fontSize: "12px", maxWidth: 520 } },
+          opRetrying
+            ? "This takes up to a minute right after the plugin is installed or updated."
+            : "Right after the plugin is installed or updated this clears within a minute: retry, or reload the page. " +
+              "If it persists, an admin can check in Settings → Plugins that the plugin and its operators are enabled for your role.",
+        ),
+        !opRetrying
+          ? h(
+              "button",
+              {
+                onClick: function () {
+                  if (USE_REFRESH_OPERATORS && datasetName) setOpAttempts(0);
+                  else window.location.reload();
+                },
+                style: Object.assign({}, CARD_BTN_STYLE, {
+                  border: "1px solid #404040",
+                  padding: "4px 12px",
+                  color: "#C1BFBD",
+                }),
+              },
+              USE_REFRESH_OPERATORS && datasetName ? "Retry" : "Reload the page to retry",
+            )
+          : null,
+      );
     }
 
     // --- Render: Field discovery loading ---
